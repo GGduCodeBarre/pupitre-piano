@@ -1,5 +1,5 @@
 /* ============================================================================
-   PUPITRE PIANO — Application PWA Hors-Ligne (Samsung Galaxy Tab S7 FE & S Pen)
+   PUPITRE PIANO v2.0 — PWA Hors-Ligne (Samsung Galaxy Tab S7 FE, S Pen & Clavier)
    ============================================================================ */
 (() => {
   'use strict';
@@ -7,73 +7,132 @@
   const BACKUP_FILENAME = '_bibliotheque_piano.json';
   const PDF_WORKER_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
   const DB_NAME = 'PupitrePianoDB';
-  const DB_VERSION = 1;
+  const DB_VERSION = 2;
   const LIST_CHUNK_SIZE = 120;
+  const MAX_CACHED_PDF_BYTES = 25 * 1024 * 1024; // 25 Mo max par fichier en cache miroir
 
   const DEFAULT_PEDAL_PREV = ['ArrowLeft', 'ArrowUp', 'PageUp', 'Backspace'];
   const DEFAULT_PEDAL_NEXT = ['ArrowRight', 'ArrowDown', 'PageDown', ' ', 'Space', 'Enter'];
 
+  // Palette de 20 couleurs pour Stylo, Surligneur et Texte clavier
+  const ANNOTATION_COLORS = [
+    { hex: '#111827', name: 'Noir encre' },
+    { hex: '#475569', name: 'Gris ardoise' },
+    { hex: '#78350f', name: 'Brun sépia' },
+    { hex: '#991b1b', name: 'Bordeaux' },
+    { hex: '#dc2626', name: 'Rouge vif' },
+    { hex: '#ea580c', name: 'Orange vif' },
+    { hex: '#d97706', name: 'Ambre doré' },
+    { hex: '#facc15', name: 'Jaune fluo' },
+    { hex: '#a3e635', name: 'Citron vert' },
+    { hex: '#16a34a', name: 'Vert franc' },
+    { hex: '#065f46', name: 'Vert sapin' },
+    { hex: '#2dd4bf', name: 'Menthe fluo' },
+    { hex: '#06b6d4', name: 'Cyan' },
+    { hex: '#38bdf8', name: 'Bleu ciel' },
+    { hex: '#2563eb', name: 'Bleu royal' },
+    { hex: '#1e3a8a', name: 'Bleu nuit' },
+    { hex: '#6366f1', name: 'Indigo' },
+    { hex: '#9333ea', name: 'Violet' },
+    { hex: '#ec4899', name: 'Rose vif' },
+    { hex: '#f472b6', name: 'Rose pastel' }
+  ];
+
+  function createDefaultProfileSettings(overrides = {}) {
+    return Object.assign({
+      hideTutorials: false,
+      defaultSort: 'az',
+      showMemoBar: true,
+      resumeLastPage: false,
+      fitMode: 'height',
+      autoCollapseToolbar: false,
+      keepScreenAwake: true,
+      sPenOnly: true,
+      tapMargins: true,
+      swipeTurn: true,
+      autoSaveOnExit: false,
+      filtersCollapsed: false,
+      penColor: '#111827',
+      penWidth: 0.0028,
+      hlColor: '#facc15',
+      hlWidth: 0.020,
+      hlOpacity: 0.35,
+      textColor: '#1e3a8a',
+      textSize: 0.022,
+      textBold: true,
+      textItalic: false,
+      eraserRadius: 0.016
+    }, overrides);
+  }
+
+  function createDefaultProfiles() {
+    return [
+      {
+        id: 'p_donna',
+        name: 'Donna',
+        color: '#ec4899',
+        favorites: {},
+        recentOpened: {},
+        status: {},
+        memos: {},
+        settings: createDefaultProfileSettings({ penColor: '#111827', hlColor: '#f472b6', textColor: '#be185d' })
+      },
+      {
+        id: 'p_gaetan',
+        name: 'Gaëtan',
+        color: '#2563eb',
+        favorites: {},
+        recentOpened: {},
+        status: {},
+        memos: {},
+        settings: createDefaultProfileSettings({ penColor: '#111827', hlColor: '#facc15', textColor: '#1d4ed8' })
+      }
+    ];
+  }
+
   /* -------------------- ÉTAT GLOBAL -------------------- */
   const state = {
     db: null,
+    swReg: null,
     dirHandle: null,
     savedDirHandle: null,
-    dirMode: 'none', // 'fsa' | 'fallback' | 'demo'
+    dirMode: 'none', // 'fsa' | 'cached_fsa' | 'fallback' | 'demo' | 'none'
     folderName: '',
+    bgCacheAbort: 0,
 
-    scores: [],         // [{ id, name, fileName, folder, handle, fileObj, memoryBytes, lastModified, size, pageCount }]
+    scores: [],
     filteredScores: [],
     renderedCount: 0,
     selectedScoreId: null,
 
     // Filtres bibliothèque
-    activeTab: 'all',     // 'all' | 'favorites' | 'recent' | 'modified'
-    activeStatus: 'all',  // 'all' | 'todo' | 'learning' | 'mastered'
+    activeTab: 'all',      // 'all' | 'favorites' | 'recent' | 'modified'
+    activeStatus: 'all',   // 'all' | 'todo' | 'learning' | 'mastered'
     activeSubfolder: 'ALL',
-    sortBy: 'az',         // 'az' | 'za' | 'modified' | 'recent'
+    sortBy: 'az',          // 'az' | 'za' | 'recent' | 'modified'
     searchQuery: '',
 
-    // Données persistantes multi-profils
+    // Données persistantes multi-profils (Donna & Gaëtan par défaut)
     appData: {
-      activeProfileId: 'p_default',
-      profiles: [
-        {
-          id: 'p_default',
-          name: 'Pianiste 1',
-          color: '#d97706',
-          favorites: {},     // { [scoreId]: true }
-          recentOpened: {},  // { [scoreId]: { ts, lastPage } }
-          status: {},        // { [scoreId]: 'todo' | 'learning' | 'mastered' }
-          memos: {}          // { [scoreId]: string }
-        }
-      ],
+      schemaVersion: 2,
+      activeProfileId: 'p_donna',
+      profiles: createDefaultProfiles(),
       pedal: {
         prevKeys: [...DEFAULT_PEDAL_PREV],
-        nextKeys: [...DEFAULT_PEDAL_NEXT],
-        tapMargins: true
+        nextKeys: [...DEFAULT_PEDAL_NEXT]
       },
-      prefs: {
-        sPenOnly: true,
-        fitMode: 'height',   // 'height' | 'width'
-        autoSaveOnExit: false,
-        penColor: '#111827',
-        penWidth: 0.0030,
-        hlColor: '#facc15',
-        hlWidth: 0.018
-      },
-      annotatedIds: {}       // { [scoreId]: timestamp }
+      annotatedIds: {}
     },
 
-    // Cache d'aperçus Page 1 (LRU max 45)
     previewCache: new Map(),
     previewTaskToken: 0,
 
-    // État du Lecteur Plein Écran & S Pen
+    // Lecteur Plein Écran, S Pen & Texte Clavier
     reader: {
       isOpen: false,
       score: null,
       pdfDoc: null,
-      baseBytes: null,       // Uint8Array propre (sans annotations) ou courant
+      baseBytes: null,
       pageNum: 1,
       pageCount: 1,
       zoomFactor: 1.0,
@@ -81,29 +140,53 @@
       cssHeight: 0,
       dpr: 1,
 
-      tool: 'pen',           // 'nav' | 'pen' | 'highlighter' | 'eraser'
-      strokesByPage: {},     // { [pageNum]: [ { tool, color, widthNorm, opacity, points: [[x,y], ...] } ] }
-      undoByPage: {},        // { [pageNum]: [ snapshotArray ] }
-      redoByPage: {},        // { [pageNum]: [ snapshotArray ] }
+      tool: 'pen', // 'nav' | 'pen' | 'highlighter' | 'text' | 'eraser'
+      strokesByPage: {},
+      undoByPage: {},
+      redoByPage: {},
       dirty: false,
 
-      drawing: null,         // trait ou geste en cours
+      drawing: null,
+      textEditor: {
+        active: false,
+        editingIndex: -1, // -1 = nouveau texte, >= 0 = index existant dans strokesByPage[pageNum]
+        xNorm: 0.2,
+        yNorm: 0.2,
+        originalItem: null,
+        dragging: null
+      },
+      lastTapTime: 0,
+      lastTapPos: null,
+
       renderToken: 0,
-      pageBitmapCache: new Map(), // pré-rendu des pages du PDF courant
       wakeLock: null,
       toolbarCollapsed: false
     },
 
-    // Apprentissage touche pédale Bluetooth
-    learningPedalSide: null, // 'prev' | 'next' | null
+    learningPedalSide: null,
     deferredInstallPrompt: null,
     backupTimer: null
   };
 
-  /* -------------------- RACCOURCIS DOM -------------------- */
+  /* -------------------- RACCOURCIS DOM SÉCURISÉS -------------------- */
   const $ = (id) => document.getElementById(id);
 
-  /* -------------------- INDEXEDDB -------------------- */
+  function setHidden(id, hidden) {
+    const el = typeof id === 'string' ? $(id) : id;
+    if (el && el.classList) {
+      el.classList.toggle('hidden', !!hidden);
+    }
+  }
+
+  function toggleClass(id, cls, force) {
+    const el = typeof id === 'string' ? $(id) : id;
+    if (el && el.classList) {
+      if (typeof force === 'boolean') el.classList.toggle(cls, force);
+      else el.classList.toggle(cls);
+    }
+  }
+
+  /* -------------------- INDEXEDDB (v2 avec pdfCache) -------------------- */
   function openDatabase() {
     return new Promise((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -112,6 +195,7 @@
         if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
         if (!db.objectStoreNames.contains('strokes')) db.createObjectStore('strokes');
         if (!db.objectStoreNames.contains('cleanPdfs')) db.createObjectStore('cleanPdfs');
+        if (!db.objectStoreNames.contains('pdfCache')) db.createObjectStore('pdfCache');
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -161,8 +245,9 @@
   }
 
   /* -------------------- UTILITAIRES -------------------- */
-  function showToast(msg, duration = 2400) {
+  function showToast(msg, duration = 2300) {
     const container = $('toast-container');
+    if (!container) return;
     const el = document.createElement('div');
     el.className = 'toast';
     el.textContent = msg;
@@ -180,6 +265,16 @@
       .toLowerCase()
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '');
+  }
+
+  function escapeHtml(str) {
+    return (str || '').replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    }[c]));
   }
 
   function formatDateShort(ts) {
@@ -212,7 +307,14 @@
       prof = state.appData.profiles[0];
       state.appData.activeProfileId = prof.id;
     }
+    if (!prof.settings) {
+      prof.settings = createDefaultProfileSettings();
+    }
     return prof;
+  }
+
+  function getProfSettings() {
+    return getActiveProfile().settings;
   }
 
   function cloneStrokesMap(mapObj) {
@@ -224,21 +326,97 @@
     return Object.values(strokesByPage).some((arr) => Array.isArray(arr) && arr.length > 0);
   }
 
+  /* -------------------- MIGRATION DOUCE v1 -> v2 (DONNA & GAËTAN) -------------------- */
+  function migrateAndNormalizeAppData(raw) {
+    if (!raw || !Array.isArray(raw.profiles) || raw.profiles.length === 0) {
+      return state.appData;
+    }
+    const legacyGlobalPrefs = raw.prefs || {};
+    const legacyTapMargins = raw.pedal && typeof raw.pedal.tapMargins === 'boolean' ? raw.pedal.tapMargins : true;
+
+    let profiles = raw.profiles.map((p) => ({
+      id: p.id || ('p_' + Math.random().toString(36).slice(2, 8)),
+      name: p.name || 'Profil',
+      color: p.color || '#ec4899',
+      favorites: p.favorites || {},
+      recentOpened: p.recentOpened || {},
+      status: p.status || {},
+      memos: p.memos || {},
+      settings: createDefaultProfileSettings(
+        Object.assign({ tapMargins: legacyTapMargins }, legacyGlobalPrefs, p.settings || {})
+      )
+    }));
+
+    let activeId = raw.activeProfileId || profiles[0].id;
+
+    // Si l'utilisateur vient de la v1 avec uniquement le profil générique "Pianiste 1",
+    // on le convertit en Donna (rose) en conservant ses favoris/essais et on ajoute Gaëtan (bleu) !
+    if (profiles.length === 1 && (profiles[0].id === 'p_default' || profiles[0].name === 'Pianiste 1')) {
+      profiles[0].id = 'p_donna';
+      profiles[0].name = 'Donna';
+      profiles[0].color = '#ec4899';
+      activeId = 'p_donna';
+
+      profiles.push({
+        id: 'p_gaetan',
+        name: 'Gaëtan',
+        color: '#2563eb',
+        favorites: {},
+        recentOpened: {},
+        status: {},
+        memos: {},
+        settings: createDefaultProfileSettings(
+          Object.assign({ tapMargins: legacyTapMargins }, legacyGlobalPrefs, {
+            hlColor: '#facc15',
+            textColor: '#1d4ed8'
+          })
+        )
+      });
+    }
+
+    return {
+      schemaVersion: 2,
+      activeProfileId: activeId,
+      profiles,
+      pedal: {
+        prevKeys: Array.isArray(raw.pedal?.prevKeys) ? raw.pedal.prevKeys : [...DEFAULT_PEDAL_PREV],
+        nextKeys: Array.isArray(raw.pedal?.nextKeys) ? raw.pedal.nextKeys : [...DEFAULT_PEDAL_NEXT]
+      },
+      annotatedIds: raw.annotatedIds || {}
+    };
+  }
+
   /* -------------------- SERVICE WORKER & MOTEURS PDF HORS-LIGNE -------------------- */
   async function initOfflineCapabilities() {
+    if (navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().catch(() => {});
+    }
+
     let swReady = false;
     if ('serviceWorker' in navigator) {
       try {
-        await navigator.serviceWorker.register('./sw.js', { scope: './' });
+        const reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
+        state.swReg = reg;
         swReady = true;
+
+        // Rechargement automatique propre lorsqu'une mise à jour GitHub Pages est détectée
+        let refreshing = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (refreshing) return;
+          if (state.reader.isOpen && state.reader.dirty) {
+            showToast('Mise à jour prête : elle sera active à la prochaine ouverture.');
+            return;
+          }
+          refreshing = true;
+          window.location.reload();
+        });
       } catch (err) {
-        console.warn('Service Worker non actif sur ce protocole:', err);
+        console.warn('Service Worker non disponible sur ce protocole:', err);
       }
     }
 
     if (window.pdfjsLib) {
       try {
-        // Création d'un Blob Worker à partir du script mis en cache par le Service Worker (100% compatible mode avion)
         const resp = await fetch(PDF_WORKER_CDN, { mode: 'cors' });
         if (resp.ok) {
           const workerBlob = await resp.blob();
@@ -253,16 +431,43 @@
     }
 
     const badge = $('offline-badge');
-    if (window.pdfjsLib && window.PDFLib) {
-      badge.textContent = swReady ? 'Hors-ligne prêt ✓' : 'Moteurs PDF prêts';
-      badge.classList.remove('pending');
-      badge.classList.add('ready');
-    } else {
-      badge.textContent = 'Connexion requise au 1er lancement';
+    if (badge) {
+      if (window.pdfjsLib && window.PDFLib) {
+        badge.textContent = swReady ? 'Hors-ligne prêt ✓' : 'Prêt';
+        badge.classList.remove('pending');
+        badge.classList.add('ready');
+      } else {
+        badge.textContent = 'Connexion requise au 1er lancement';
+      }
     }
   }
 
-  /* -------------------- PERSISTANCE PROFILS & SAUVEGARDE DOSSIER -------------------- */
+  async function manualAppUpdate() {
+    if (!navigator.onLine) {
+      showToast('Activez le Wi-Fi quelques secondes pour vérifier les mises à jour.');
+      return;
+    }
+    showToast('Recherche de mise à jour sur GitHub Pages…');
+    try {
+      if (state.swReg) {
+        await state.swReg.update();
+        if (state.swReg.waiting) {
+          state.swReg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          return;
+        }
+      }
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      window.location.reload();
+    } catch (err) {
+      console.warn('Mise à jour manuelle:', err);
+      window.location.reload();
+    }
+  }
+
+  /* -------------------- PERSISTANCE PROFILS & CATALOGUE INSTANTANÉ -------------------- */
   async function saveAppState(syncToFolder = true) {
     await dbPut('kv', 'appState', state.appData);
     if (syncToFolder && state.dirMode === 'fsa' && state.dirHandle) {
@@ -270,11 +475,29 @@
     }
   }
 
+  async function saveCatalogCache() {
+    if (state.dirMode !== 'fsa' && state.dirMode !== 'cached_fsa') return;
+    const serializable = state.scores.map((s) => ({
+      id: s.id,
+      name: s.name,
+      fileName: s.fileName,
+      folder: s.folder,
+      lastModified: s.lastModified || 0,
+      size: s.size || 0,
+      pageCount: s.pageCount || null
+    }));
+    await dbPut('kv', 'cachedCatalog', {
+      folderName: state.folderName,
+      updatedAt: Date.now(),
+      scores: serializable
+    });
+  }
+
   function scheduleFolderBackup() {
     if (state.backupTimer) clearTimeout(state.backupTimer);
     state.backupTimer = setTimeout(() => {
-      writeBackupJsonToFolder().catch((err) => console.warn('Sauvegarde JSON différée:', err));
-    }, 1100);
+      writeBackupJsonToFolder().catch(() => {});
+    }, 1200);
   }
 
   async function writeBackupJsonToFolder() {
@@ -283,45 +506,64 @@
       const fh = await state.dirHandle.getFileHandle(BACKUP_FILENAME, { create: true });
       const writable = await fh.createWritable();
       const payload = JSON.stringify({
-        version: 1,
+        version: 2,
         exportedAt: Date.now(),
         appData: state.appData
       }, null, 2);
       await writable.write(payload);
       await writable.close();
-    } catch (err) {
-      console.warn('Impossible d\'écrire _bibliotheque_piano.json :', err);
-    }
+    } catch (_) {}
   }
 
   async function tryRestoreFromFolderBackup(dirHandle) {
     try {
       const fh = await dirHandle.getFileHandle(BACKUP_FILENAME, { create: false });
       const file = await fh.getFile();
-      const text = await file.text();
-      const parsed = JSON.parse(text);
-      if (parsed && parsed.appData && Array.isArray(parsed.appData.profiles) && parsed.appData.profiles.length > 0) {
-        // Si la base locale n'a que le profil vierge par défaut, on restaure la sauvegarde du dossier
-        const prof0 = state.appData.profiles[0];
-        const isLocalFresh =
-          state.appData.profiles.length === 1 &&
-          Object.keys(prof0.favorites || {}).length === 0 &&
-          Object.keys(prof0.recentOpened || {}).length === 0 &&
-          Object.keys(prof0.status || {}).length === 0;
-
-        if (isLocalFresh) {
-          state.appData = Object.assign({}, state.appData, parsed.appData);
+      const parsed = JSON.parse(await file.text());
+      if (parsed && parsed.appData && Array.isArray(parsed.appData.profiles)) {
+        const allEmpty = state.appData.profiles.every(
+          (p) => Object.keys(p.favorites || {}).length === 0 && Object.keys(p.recentOpened || {}).length === 0
+        );
+        if (allEmpty) {
+          state.appData = migrateAndNormalizeAppData(parsed.appData);
           await dbPut('kv', 'appState', state.appData);
-          updateProfileHeaderUI();
-          showToast('Profils et favoris restaurés depuis le dossier ✓');
+          applyActiveProfileSettingsToUI();
         }
       }
-    } catch (_) {
-      // Aucun fichier _bibliotheque_piano.json existant pour l'instant
+    } catch (_) {}
+  }
+
+  /* -------------------- DOSSIER LOCAL & CACHE MIROIR AUTOMATIQUE -------------------- */
+  function updateFolderStatusUI() {
+    const badge = $('folder-name-badge');
+    if (badge) {
+      if (state.folderName) {
+        badge.textContent = `📁 ${state.folderName}`;
+        setHidden(badge, false);
+      } else {
+        setHidden(badge, true);
+      }
+    }
+    const titleEl = $('settings-folder-name');
+    const metaEl = $('settings-folder-meta');
+    if (titleEl && metaEl) {
+      if (state.folderName) {
+        titleEl.textContent = `📁 ${state.folderName}`;
+        const modeNote = state.dirMode === 'fsa'
+          ? 'Accès direct actif (lecture & écrasement PDF)'
+          : state.dirMode === 'cached_fsa'
+          ? 'Chargement instantané depuis la mémoire locale'
+          : state.dirMode === 'demo'
+          ? 'Mode démonstration'
+          : 'Mode lecture locale';
+        metaEl.textContent = `${state.scores.length} partition${state.scores.length > 1 ? 's' : ''} · ${modeNote}`;
+      } else {
+        titleEl.textContent = 'Aucun dossier configuré';
+        metaEl.textContent = 'Choisissez une seule fois votre dossier de partitions.';
+      }
     }
   }
 
-  /* -------------------- ACCÈS AU DOSSIER LOCAL (ANDROID / CHROME / FALLBACK) -------------------- */
   async function openDirectoryPicker() {
     if ('showDirectoryPicker' in window) {
       try {
@@ -329,59 +571,72 @@
           id: 'pupitre-piano-root',
           mode: 'readwrite'
         });
-        await activateDirectoryHandle(handle);
+        await activateDirectoryHandle(handle, { silent: false });
         return;
       } catch (err) {
         if (err && err.name === 'AbortError') return;
-        console.warn('showDirectoryPicker non disponible dans ce contexte, bascule fallback:', err);
+        console.warn('showDirectoryPicker indisponible, bascule fallback:', err);
       }
     }
-    // Fallback input webkitdirectory (lecture seule + téléchargement à l'enregistrement)
-    $('fallback-dir-input').click();
+    const fb = $('fallback-dir-input');
+    if (fb) fb.click();
   }
 
-  async function reconnectSavedDirectory() {
-    if (!state.savedDirHandle) {
-      return openDirectoryPicker();
+  async function rescanCurrentFolder() {
+    if (state.dirHandle) {
+      await scanFsaDirectory(state.dirHandle, { silent: false });
+      return;
     }
-    try {
-      let perm = await state.savedDirHandle.queryPermission({ mode: 'readwrite' });
-      if (perm !== 'granted') {
-        perm = await state.savedDirHandle.requestPermission({ mode: 'readwrite' });
-      }
-      if (perm === 'granted') {
-        await activateDirectoryHandle(state.savedDirHandle);
-        return;
-      }
-    } catch (err) {
-      console.warn('Réactivation directe refusée par Android, réouverture du sélecteur mémorisé:', err);
+    if (state.savedDirHandle) {
+      try {
+        let perm = await state.savedDirHandle.queryPermission({ mode: 'readwrite' });
+        if (perm !== 'granted') {
+          perm = await state.savedDirHandle.requestPermission({ mode: 'readwrite' });
+        }
+        if (perm === 'granted') {
+          await activateDirectoryHandle(state.savedDirHandle, { silent: false });
+          return;
+        }
+      } catch (_) {}
     }
     await openDirectoryPicker();
   }
 
-  async function activateDirectoryHandle(dirHandle) {
+  async function activateDirectoryHandle(dirHandle, { silent = false } = {}) {
     state.dirHandle = dirHandle;
     state.savedDirHandle = dirHandle;
     state.dirMode = 'fsa';
     state.folderName = dirHandle.name || 'Partitions';
 
     await dbPut('kv', 'dirHandle', dirHandle);
-    $('btn-reconnect-folder').classList.add('hidden');
-    $('folder-name-badge').textContent = `📁 ${state.folderName}`;
-    $('folder-name-badge').classList.remove('hidden');
+    updateFolderStatusUI();
 
     await tryRestoreFromFolderBackup(dirHandle);
-    await scanFsaDirectory(dirHandle);
+    await scanFsaDirectory(dirHandle, { silent });
   }
 
-  async function scanFsaDirectory(rootHandle) {
+  async function resolveFileHandleByRelPath(rootHandle, relPath) {
+    const parts = relPath.split('/').filter(Boolean);
+    let currDir = rootHandle;
+    for (let i = 0; i < parts.length - 1; i++) {
+      currDir = await currDir.getDirectoryHandle(parts[i], { create: false });
+    }
+    return await currDir.getFileHandle(parts[parts.length - 1], { create: false });
+  }
+
+  async function scanFsaDirectory(rootHandle, { silent = false } = {}) {
     const progressWrap = $('scan-progress-bar');
     const progressFill = $('scan-progress-fill');
     const progressText = $('scan-progress-text');
 
-    progressWrap.classList.remove('hidden');
-    progressFill.style.width = '5%';
-    progressText.textContent = 'Recherche des fichiers PDF…';
+    if (!silent) {
+      setHidden(progressWrap, false);
+      if (progressFill) progressFill.style.width = '5%';
+      if (progressText) progressText.textContent = 'Indexation des partitions…';
+    }
+
+    // Conserver pageCount déjà connu
+    const prevPageCounts = new Map(state.scores.map((s) => [s.id, s.pageCount]));
 
     const rawEntries = [];
     async function walk(dirH, prefix) {
@@ -404,7 +659,7 @@
 
     const total = rawEntries.length;
     const loadedScores = [];
-    const BATCH = 25;
+    const BATCH = 30;
 
     for (let i = 0; i < total; i += BATCH) {
       const slice = rawEntries.slice(i, i + BATCH);
@@ -421,7 +676,7 @@
             memoryBytes: null,
             lastModified: file.lastModified || 0,
             size: file.size || 0,
-            pageCount: null
+            pageCount: prevPageCounts.get(item.relPath) || null
           };
         } catch (_) {
           return null;
@@ -430,18 +685,55 @@
       for (const r of results) {
         if (r) loadedScores.push(r);
       }
-      const pct = total > 0 ? Math.round((Math.min(i + BATCH, total) / total) * 100) : 100;
-      progressFill.style.width = `${pct}%`;
-      progressText.textContent = `Chargement : ${Math.min(i + BATCH, total)} / ${total} PDF`;
+      if (!silent && progressFill && progressText) {
+        const pct = total > 0 ? Math.round((Math.min(i + BATCH, total) / total) * 100) : 100;
+        progressFill.style.width = `${pct}%`;
+        progressText.textContent = `${Math.min(i + BATCH, total)} / ${total} PDF`;
+      }
     }
 
-    setTimeout(() => progressWrap.classList.add('hidden'), 320);
+    if (!silent) {
+      setTimeout(() => setHidden(progressWrap, true), 280);
+    }
 
+    const prevCount = state.scores.length;
     state.scores = loadedScores;
-    state.previewCache.clear();
+    await saveCatalogCache();
+    updateFolderStatusUI();
     populateSubfolderSelect();
-    applyFiltersAndRenderList(true);
-    showToast(`${loadedScores.length} partition${loadedScores.length > 1 ? 's' : ''} chargée${loadedScores.length > 1 ? 's' : ''}`);
+    applyFiltersAndRenderList(!state.selectedScoreId);
+
+    if (!silent) {
+      showToast(`${loadedScores.length} partition${loadedScores.length > 1 ? 's' : ''} prête${loadedScores.length > 1 ? 's' : ''}`);
+    } else if (loadedScores.length !== prevCount && prevCount > 0) {
+      showToast(`Bibliothèque synchronisée (${loadedScores.length} partitions)`);
+    }
+
+    // Mise en cache miroir silencieuse en tâche de fond pour ouverture instantanée sans permission au prochain démarrage
+    mirrorPdfsInBackground(loadedScores);
+  }
+
+  async function mirrorPdfsInBackground(scoresList) {
+    const token = ++state.bgCacheAbort;
+    for (const sc of scoresList) {
+      if (token !== state.bgCacheAbort) return;
+      if (!sc.handle || (sc.size && sc.size > MAX_CACHED_PDF_BYTES)) continue;
+      try {
+        const existing = await dbGet('pdfCache', sc.id);
+        if (existing && existing.lastModified === sc.lastModified && existing.bytes) {
+          continue;
+        }
+        const file = await sc.handle.getFile();
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        await dbPut('pdfCache', sc.id, {
+          lastModified: file.lastModified || sc.lastModified,
+          bytes
+        });
+      } catch (_) {
+        // Ignorer silencieusement si quota ou fichier verrouillé
+      }
+      await new Promise((r) => setTimeout(r, 18));
+    }
   }
 
   function handleFallbackDirectoryFiles(fileList) {
@@ -452,10 +744,7 @@
     }
     state.dirMode = 'fallback';
     const firstRel = files[0].webkitRelativePath || '';
-    const rootFolder = firstRel.includes('/') ? firstRel.split('/')[0] : 'Dossier importé';
-    state.folderName = rootFolder;
-    $('folder-name-badge').textContent = `📁 ${rootFolder}`;
-    $('folder-name-badge').classList.remove('hidden');
+    state.folderName = firstRel.includes('/') ? firstRel.split('/')[0] : 'Dossier importé';
 
     state.scores = files.map((file) => {
       const rel = file.webkitRelativePath || file.name;
@@ -477,31 +766,112 @@
     });
 
     state.previewCache.clear();
+    updateFolderStatusUI();
     populateSubfolderSelect();
     applyFiltersAndRenderList(true);
     showToast(`${state.scores.length} partitions chargées`);
   }
 
-  /* -------------------- GÉNÉRATEUR DE 3 PARTITIONS DE DÉMONSTRATION -------------------- */
+  /* -------------------- LECTURE DES OCTETS PDF (AVEC CACHE INSTANTANÉ) -------------------- */
+  async function readRawDiskBytes(score) {
+    if (score.memoryBytes) {
+      return new Uint8Array(score.memoryBytes.slice(0));
+    }
+
+    // 1. Si le handle direct est actif, lecture disque fraîche + mise à jour cache
+    if (score.handle && state.dirMode === 'fsa') {
+      try {
+        const f = await score.handle.getFile();
+        score.lastModified = f.lastModified;
+        score.size = f.size;
+        const arr = new Uint8Array(await f.arrayBuffer());
+        if (arr.byteLength <= MAX_CACHED_PDF_BYTES) {
+          dbPut('pdfCache', score.id, { lastModified: f.lastModified, bytes: arr }).catch(() => {});
+        }
+        return arr;
+      } catch (_) {}
+    }
+
+    // 2. Lecture instantanée depuis le cache miroir IndexedDB (zéro popup même après redémarrage tablette !)
+    const cached = await dbGet('pdfCache', score.id);
+    if (cached && cached.bytes) {
+      const raw = cached.bytes instanceof Uint8Array ? cached.bytes : new Uint8Array(cached.bytes);
+      return new Uint8Array(raw.slice(0));
+    }
+
+    // 3. Si le fichier n'était pas encore en cache miroir, reconnexion transparente sur le geste en cours
+    if (state.savedDirHandle) {
+      let perm = await state.savedDirHandle.queryPermission({ mode: 'readwrite' });
+      if (perm !== 'granted') {
+        perm = await state.savedDirHandle.requestPermission({ mode: 'readwrite' });
+      }
+      if (perm === 'granted') {
+        state.dirHandle = state.savedDirHandle;
+        state.dirMode = 'fsa';
+        score.handle = await resolveFileHandleByRelPath(state.dirHandle, score.id);
+        const f = await score.handle.getFile();
+        score.lastModified = f.lastModified;
+        score.size = f.size;
+        const arr = new Uint8Array(await f.arrayBuffer());
+        if (arr.byteLength <= MAX_CACHED_PDF_BYTES) {
+          dbPut('pdfCache', score.id, { lastModified: f.lastModified, bytes: arr }).catch(() => {});
+        }
+        updateFolderStatusUI();
+        return arr;
+      }
+    }
+
+    if (score.fileObj) {
+      return new Uint8Array(await score.fileObj.arrayBuffer());
+    }
+
+    throw new Error('Fichier PDF inaccessible');
+  }
+
+  async function ensureLiveFileWriteHandle(score) {
+    if (state.dirMode === 'fsa' && score.handle) {
+      let perm = await score.handle.queryPermission({ mode: 'readwrite' });
+      if (perm !== 'granted') {
+        perm = await score.handle.requestPermission({ mode: 'readwrite' });
+      }
+      if (perm === 'granted') return score.handle;
+    }
+
+    if (state.savedDirHandle) {
+      let perm = await state.savedDirHandle.queryPermission({ mode: 'readwrite' });
+      if (perm !== 'granted') {
+        perm = await state.savedDirHandle.requestPermission({ mode: 'readwrite' });
+      }
+      if (perm === 'granted') {
+        state.dirHandle = state.savedDirHandle;
+        state.dirMode = 'fsa';
+        updateFolderStatusUI();
+        score.handle = await resolveFileHandleByRelPath(state.dirHandle, score.id);
+        return score.handle;
+      }
+    }
+    return null;
+  }
+
+  /* -------------------- PARTITIONS DE DÉMONSTRATION -------------------- */
   async function loadDemoScores() {
     if (!window.PDFLib) {
       showToast('Moteur PDF en cours de chargement…');
       return;
     }
     const { PDFDocument, StandardFonts, rgb } = window.PDFLib;
-
     const demoSpecs = [
       {
-        id: 'Chopin/Chopin - Nocturne Op. 9 No. 2 (Mi bémol majeur).pdf',
-        name: 'Chopin - Nocturne Op. 9 No. 2 (Mi bémol majeur)',
+        id: 'Chopin/Chopin - Nocturne Op. 9 No. 2.pdf',
+        name: 'Chopin - Nocturne Op. 9 No. 2',
         folder: 'Chopin',
         tempo: 'Andante (♩. = 54)',
         pages: 3,
         modifiedOffset: 1000 * 60 * 45
       },
       {
-        id: 'Debussy/Debussy - Clair de Lune (Suite Bergamasque).pdf',
-        name: 'Debussy - Clair de Lune (Suite Bergamasque)',
+        id: 'Debussy/Debussy - Clair de Lune.pdf',
+        name: 'Debussy - Clair de Lune',
         folder: 'Debussy',
         tempo: 'Andante très expressif (9/8)',
         pages: 4,
@@ -524,53 +894,25 @@
       const fontItalic = await doc.embedFont(StandardFonts.TimesRomanItalic);
 
       for (let p = 1; p <= spec.pages; p++) {
-        const page = doc.addPage([595.28, 841.89]); // Format A4
+        const page = doc.addPage([595.28, 841.89]);
         const { width, height } = page.getSize();
 
         if (p === 1) {
-          page.drawText(spec.name, {
-            x: 52,
-            y: height - 62,
-            size: 17,
-            font: fontBold,
-            color: rgb(0.08, 0.08, 0.1)
-          });
-          page.drawText(spec.tempo, {
-            x: 52,
-            y: height - 86,
-            size: 11.5,
-            font: fontItalic,
-            color: rgb(0.22, 0.22, 0.26)
-          });
+          page.drawText(spec.name, { x: 52, y: height - 62, size: 17, font: fontBold, color: rgb(0.08, 0.08, 0.1) });
+          page.drawText(spec.tempo, { x: 52, y: height - 86, size: 11.5, font: fontItalic, color: rgb(0.22, 0.22, 0.26) });
         } else {
-          page.drawText(`${spec.name}  —  Page ${p}`, {
-            x: 52,
-            y: height - 46,
-            size: 10.5,
-            font: fontItalic,
-            color: rgb(0.35, 0.35, 0.4)
-          });
+          page.drawText(`${spec.name}  —  Page ${p}`, { x: 52, y: height - 46, size: 10.5, font: fontItalic, color: rgb(0.35, 0.35, 0.4) });
         }
 
-        // Dessin de systèmes piano (double portée Sol + Fa) avec mesures et notes
         const topStart = p === 1 ? height - 135 : height - 95;
         const systemsCount = p === 1 ? 4 : 5;
-
         for (let s = 0; s < systemsCount; s++) {
           const baseTrebleY = topStart - s * 148;
           const baseBassY = baseTrebleY - 58;
           const leftX = 52;
           const rightX = width - 48;
 
-          // Accolade verticale gauche
-          page.drawLine({
-            start: { x: leftX, y: baseTrebleY },
-            end: { x: leftX, y: baseBassY - 32 },
-            thickness: 1.8,
-            color: rgb(0.1, 0.1, 0.12)
-          });
-
-          // 5 lignes main droite + 5 lignes main gauche
+          page.drawLine({ start: { x: leftX, y: baseTrebleY }, end: { x: leftX, y: baseBassY - 32 }, thickness: 1.8, color: rgb(0.1, 0.1, 0.12) });
           for (let l = 0; l < 5; l++) {
             const yt = baseTrebleY - l * 8;
             const yb = baseBassY - l * 8;
@@ -578,43 +920,22 @@
             page.drawLine({ start: { x: leftX, y: yb }, end: { x: rightX, y: yb }, thickness: 0.7, color: rgb(0.18, 0.18, 0.22) });
           }
 
-          // Barres de mesure
           const measures = 4;
           const sysW = rightX - leftX;
           for (let m = 1; m <= measures; m++) {
             const bx = leftX + (sysW / measures) * m;
-            page.drawLine({
-              start: { x: bx, y: baseTrebleY },
-              end: { x: bx, y: baseBassY - 32 },
-              thickness: m === measures ? 1.5 : 0.8,
-              color: rgb(0.15, 0.15, 0.2)
-            });
+            page.drawLine({ start: { x: bx, y: baseTrebleY }, end: { x: bx, y: baseBassY - 32 }, thickness: m === measures ? 1.5 : 0.8, color: rgb(0.15, 0.15, 0.2) });
           }
 
-          // Notes illustratives sur les deux portées
           for (let n = 0; n < 12; n++) {
             const nx = leftX + 26 + n * ((sysW - 42) / 12);
-            const stepT = ((n * 3 + s * 2 + p) % 7) * 4;
-            const stepB = ((n * 2 + s + p) % 6) * 4;
-            const nyt = baseTrebleY - 28 + stepT;
-            const nyb = baseBassY - 28 + stepB;
-
+            const nyt = baseTrebleY - 28 + ((n * 3 + s * 2 + p) % 7) * 4;
+            const nyb = baseBassY - 28 + ((n * 2 + s + p) % 6) * 4;
             page.drawEllipse({ x: nx, y: nyt, xScale: 4.3, yScale: 3.1, color: rgb(0.08, 0.08, 0.1) });
             page.drawLine({ start: { x: nx + 3.9, y: nyt }, end: { x: nx + 3.9, y: nyt + 23 }, thickness: 0.95, color: rgb(0.08, 0.08, 0.1) });
-
             page.drawEllipse({ x: nx, y: nyb, xScale: 4.3, yScale: 3.1, color: rgb(0.08, 0.08, 0.1) });
             page.drawLine({ start: { x: nx + 3.9, y: nyb }, end: { x: nx + 3.9, y: nyb + 21 }, thickness: 0.95, color: rgb(0.08, 0.08, 0.1) });
           }
-
-          // Nuances musicales
-          const nuances = ['p  dolce', 'mp  espressivo', 'cresc.', 'mf', 'dim.  pp'];
-          page.drawText(nuances[(s + p) % nuances.length], {
-            x: leftX + 22,
-            y: baseTrebleY - 46,
-            size: 10,
-            font: fontItalic,
-            color: rgb(0.2, 0.2, 0.25)
-          });
         }
       }
 
@@ -635,42 +956,26 @@
 
     state.dirMode = 'demo';
     state.folderName = 'Partitions de démo';
-    $('folder-name-badge').textContent = '🎹 Mode Démo';
-    $('folder-name-badge').classList.remove('hidden');
-
     state.scores = created;
     state.previewCache.clear();
+    updateFolderStatusUI();
     populateSubfolderSelect();
     applyFiltersAndRenderList(true);
-    showToast('3 partitions de démonstration prêtes à tester au S Pen & à la pédale !');
-  }
-
-  /* -------------------- LECTURE DES OCTETS PDF (TOUJOURS COPIÉS .slice(0)) -------------------- */
-  async function readRawDiskBytes(score) {
-    if (score.memoryBytes) {
-      return new Uint8Array(score.memoryBytes.slice(0));
-    }
-    if (score.handle) {
-      const f = await score.handle.getFile();
-      score.lastModified = f.lastModified;
-      score.size = f.size;
-      const buf = await f.arrayBuffer();
-      return new Uint8Array(buf);
-    }
-    if (score.fileObj) {
-      const buf = await score.fileObj.arrayBuffer();
-      return new Uint8Array(buf);
-    }
-    throw new Error('Source PDF introuvable');
+    setHidden('modal-settings', true);
+    showToast('3 partitions de démonstration chargées');
   }
 
   /* -------------------- FILTRES, TRI & LISTE DE GAUCHE -------------------- */
   function populateSubfolderSelect() {
     const sel = $('subfolder-select');
+    const row = $('subfolder-row');
+    if (!sel || !row) return;
+
     const folders = Array.from(new Set(state.scores.map((s) => s.folder))).sort((a, b) =>
       a.localeCompare(b, 'fr', { numeric: true })
     );
-    sel.innerHTML = '<option value="ALL">Tous les dossiers</option>';
+
+    sel.innerHTML = '<option value="ALL">📂 Tous les dossiers</option>';
     for (const f of folders) {
       const opt = document.createElement('option');
       opt.value = f;
@@ -678,19 +983,39 @@
       sel.appendChild(opt);
     }
     state.activeSubfolder = 'ALL';
+    // N'afficher le sélecteur de sous-dossier que s'il y a réellement des sous-dossiers
+    const hasSubfolders = folders.length > 1 || (folders.length === 1 && folders[0] !== 'Racine');
+    setHidden(row, !hasSubfolders);
   }
 
   function updateCountsUI() {
     const prof = getActiveProfile();
-    $('count-all').textContent = state.scores.length;
-    const favCount = state.scores.reduce((acc, s) => acc + (prof.favorites[s.id] ? 1 : 0), 0);
-    $('count-fav').textContent = favCount;
+    const cAll = $('count-all');
+    const cFav = $('count-fav');
+    if (cAll) cAll.textContent = state.scores.length;
+    if (cFav) {
+      const favCount = state.scores.reduce((acc, s) => acc + (prof.favorites[s.id] ? 1 : 0), 0);
+      cFav.textContent = favCount;
+    }
+  }
+
+  function syncSortButtonsUI() {
+    document.querySelectorAll('.sort-seg-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.sort === state.sortBy);
+    });
   }
 
   function applyFiltersAndRenderList(autoSelectFirst = false) {
     updateCountsUI();
     const prof = getActiveProfile();
     const q = normalizeStr(state.searchQuery.trim());
+
+    const hasActiveFilter =
+      state.activeTab !== 'all' ||
+      state.activeStatus !== 'all' ||
+      state.activeSubfolder !== 'ALL' ||
+      q.length > 0;
+    setHidden('btn-reset-filters', !hasActiveFilter);
 
     let list = state.scores.filter((s) => {
       if (state.activeTab === 'favorites' && !prof.favorites[s.id]) return false;
@@ -712,7 +1037,6 @@
       return true;
     });
 
-    // Mode de tri effectif
     let effectiveSort = state.sortBy;
     if (state.activeTab === 'recent') effectiveSort = 'recent';
     if (state.activeTab === 'modified') effectiveSort = 'modified';
@@ -737,10 +1061,13 @@
     });
 
     state.filteredScores = list;
-    $('results-summary').textContent =
-      `${list.length} partition${list.length > 1 ? 's' : ''} affichée${list.length > 1 ? 's' : ''}`;
+    const sumEl = $('results-summary');
+    if (sumEl) {
+      sumEl.textContent = `${list.length} partition${list.length > 1 ? 's' : ''}`;
+    }
 
     const container = $('score-list');
+    if (!container) return;
     container.innerHTML = '';
     state.renderedCount = 0;
 
@@ -754,8 +1081,8 @@
       empty.className = 'empty-list-state';
       empty.innerHTML = `
         <div class="empty-icon">🔍</div>
-        <h3>Aucune partition correspondante</h3>
-        <p>Modifiez la recherche ou réinitialisez les filtres actifs.</p>
+        <h3>Aucune partition trouvée</h3>
+        <p class="tuto-hint">Essayez un autre mot-clé ou réinitialisez les filtres.</p>
       `;
       container.appendChild(empty);
       return;
@@ -774,25 +1101,27 @@
     container.innerHTML = `
       <div class="empty-list-state">
         <div class="empty-icon">🎼</div>
-        <h3>Bienvenue sur votre Pupitre</h3>
-        <p>Sélectionnez le dossier local contenant vos centaines de partitions PDF sur votre Samsung S7 FE, ou essayez le mode démonstration.</p>
+        <h3>Configuration initiale du dossier</h3>
+        <p class="tuto-hint">Sélectionnez une seule fois votre dossier local de partitions PDF : toutes vos partitions chargeront ensuite directement à chaque ouverture.</p>
         <div class="empty-actions">
-          ${hasSaved ? `<button id="btn-dyn-reconnect" class="btn btn-warning">🔄 Réactiver "${state.savedDirHandle.name}"</button>` : ''}
-          <button id="btn-dyn-open" class="btn btn-primary">📁 Choisir mon dossier de partitions</button>
-          <button id="btn-dyn-demo" class="btn btn-ghost">🎹 Charger 3 partitions de démo</button>
+          ${hasSaved ? `<button id="btn-dyn-reconnect" class="btn btn-gold">📁 Charger mon dossier "${escapeHtml(state.savedDirHandle.name)}"</button>` : ''}
+          <button id="btn-dyn-open" class="btn btn-primary">📁 Choisir le dossier de partitions</button>
+          <button id="btn-dyn-demo" class="btn btn-ghost btn-sm">🎹 Tester avec 3 partitions de démo</button>
         </div>
       </div>
     `;
     const btnRec = $('btn-dyn-reconnect');
-    if (btnRec) btnRec.addEventListener('click', reconnectSavedDirectory);
-    $('btn-dyn-open').addEventListener('click', openDirectoryPicker);
-    $('btn-dyn-demo').addEventListener('click', loadDemoScores);
+    if (btnRec) btnRec.addEventListener('click', rescanCurrentFolder);
+    const btnOpen = $('btn-dyn-open');
+    if (btnOpen) btnOpen.addEventListener('click', openDirectoryPicker);
+    const btnDemo = $('btn-dyn-demo');
+    if (btnDemo) btnDemo.addEventListener('click', loadDemoScores);
   }
 
   function renderNextScoreChunk() {
     const container = $('score-list');
     const list = state.filteredScores;
-    if (state.renderedCount >= list.length) return;
+    if (!container || state.renderedCount >= list.length) return;
 
     const prof = getActiveProfile();
     const frag = document.createDocumentFragment();
@@ -822,9 +1151,9 @@
         ? '<span class="badge-mini badge-ink">✏️ Annotée</span>'
         : '';
 
-      const dateInfo = state.activeTab === 'recent' && rec
-        ? `Consulté ${formatRelativeTime(rec.ts)}`
-        : `Modifié ${formatDateShort(s.lastModified)}`;
+      const dateInfo = (state.activeTab === 'recent' || state.sortBy === 'recent') && rec
+        ? `Lu ${formatRelativeTime(rec.ts)}`
+        : formatDateShort(s.lastModified);
 
       row.innerHTML = `
         <button class="score-fav-btn ${isFav ? 'is-fav' : ''}" title="Favori">${isFav ? '★' : '☆'}</button>
@@ -837,25 +1166,20 @@
             <span>${dateInfo}</span>
           </div>
         </div>
-        <button class="score-open-quick" title="Ouvrir en plein écran">Ouvrir ▸</button>
+        <button class="score-open-quick" title="Ouvrir">Ouvrir ▸</button>
       `;
 
-      // Clic étoile favori direct
-      const favBtn = row.querySelector('.score-fav-btn');
-      favBtn.addEventListener('click', (ev) => {
+      row.querySelector('.score-fav-btn').addEventListener('click', (ev) => {
         ev.stopPropagation();
         toggleFavorite(s.id);
       });
 
-      // Clic bouton Ouvrir rapide
-      const openBtn = row.querySelector('.score-open-quick');
-      openBtn.addEventListener('click', (ev) => {
+      row.querySelector('.score-open-quick').addEventListener('click', (ev) => {
         ev.stopPropagation();
         selectScore(s.id);
         openReaderById(s.id);
       });
 
-      // Simple clic = aperçu 1re page à droite ; Double clic = plein écran
       row.addEventListener('click', () => selectScore(s.id));
       row.addEventListener('dblclick', () => openReaderById(s.id));
 
@@ -866,30 +1190,19 @@
     state.renderedCount = limit;
   }
 
-  function escapeHtml(str) {
-    return (str || '').replace(/[&<>"']/g, (c) => ({
-      '&': '&amp;',
-      '<': '&lt;',
-      '>': '&gt;',
-      '"': '&quot;',
-      "'": '&#39;'
-    }[c]));
-  }
-
-  /* -------------------- APERÇU 1re PAGE À DROITE -------------------- */
+  /* -------------------- APERÇU DE LA 1re PAGE À DROITE -------------------- */
   async function selectScore(scoreId) {
     const score = state.scores.find((s) => s.id === scoreId);
     if (!score) return;
 
     state.selectedScoreId = scoreId;
 
-    // Mise à jour surbrillance dans la liste de gauche
     document.querySelectorAll('.score-item').forEach((el) => {
       el.classList.toggle('selected', el.dataset.id === scoreId);
     });
 
-    $('preview-empty').classList.add('hidden');
-    $('preview-content').classList.remove('hidden');
+    setHidden('preview-empty', true);
+    setHidden('preview-content', false);
 
     updatePreviewMetadataUI(score);
     await renderFirstPagePreview(score);
@@ -897,39 +1210,58 @@
 
   function updatePreviewMetadataUI(score) {
     const prof = getActiveProfile();
-    $('preview-title').textContent = score.name;
-    $('preview-folder-tag').textContent = score.folder === 'Racine' ? '📁 Racine' : `📂 ${score.folder}`;
-    $('preview-page-count').textContent = score.pageCount
-      ? `📄 ${score.pageCount} page${score.pageCount > 1 ? 's' : ''}`
-      : '📄 Calcul…';
-    $('preview-file-date').textContent = `Modifié : ${formatDateShort(score.lastModified)}`;
-    $('preview-annotated-tag').classList.toggle('hidden', !state.appData.annotatedIds[score.id]);
+    const s = prof.settings;
+
+    const titleEl = $('preview-title');
+    if (titleEl) titleEl.textContent = score.name;
+
+    const folderTag = $('preview-folder-tag');
+    if (folderTag) folderTag.textContent = score.folder === 'Racine' ? '📁 Racine' : `📂 ${score.folder}`;
+
+    const pageCountEl = $('preview-page-count');
+    if (pageCountEl) {
+      pageCountEl.textContent = score.pageCount
+        ? `📄 ${score.pageCount} page${score.pageCount > 1 ? 's' : ''}`
+        : '📄 …';
+    }
+
+    const dateEl = $('preview-file-date');
+    if (dateEl) dateEl.textContent = `Modifié : ${formatDateShort(score.lastModified)}`;
+
+    setHidden('preview-annotated-tag', !state.appData.annotatedIds[score.id]);
 
     const isFav = !!prof.favorites[score.id];
     const favBtn = $('btn-preview-fav');
-    favBtn.textContent = isFav ? '★ Favori' : '☆ Favori';
-    favBtn.classList.toggle('active', isFav);
+    if (favBtn) {
+      favBtn.textContent = isFav ? '★ Favori' : '☆ Favori';
+      favBtn.classList.toggle('active', isFav);
+    }
 
-    $('preview-profile-label').textContent = prof.name;
-    $('preview-status-select').value = prof.status[score.id] || 'none';
-    $('preview-memo-input').value = prof.memos[score.id] || '';
+    const profLabel = $('preview-profile-label');
+    if (profLabel) profLabel.textContent = prof.name;
+
+    const statusSel = $('preview-status-select');
+    if (statusSel) statusSel.value = prof.status[score.id] || 'none';
+
+    setHidden('preview-memo-wrap', !s.showMemoBar);
+    const memoIn = $('preview-memo-input');
+    if (memoIn) memoIn.value = prof.memos[score.id] || '';
   }
 
   async function renderFirstPagePreview(score) {
     const token = ++state.previewTaskToken;
     const canvas = $('preview-canvas');
+    if (!canvas) return;
     const ctx = canvas.getContext('2d');
-    const loader = $('preview-loading');
 
-    // Vérifier le cache mémoire LRU
     if (state.previewCache.has(score.id)) {
       const cached = state.previewCache.get(score.id);
-      // Rafraîchir ordre LRU
       state.previewCache.delete(score.id);
       state.previewCache.set(score.id, cached);
 
       score.pageCount = cached.pageCount;
-      $('preview-page-count').textContent = `📄 ${cached.pageCount} page${cached.pageCount > 1 ? 's' : ''}`;
+      const pcEl = $('preview-page-count');
+      if (pcEl) pcEl.textContent = `📄 ${cached.pageCount} page${cached.pageCount > 1 ? 's' : ''}`;
 
       const img = new Image();
       img.onload = () => {
@@ -943,7 +1275,7 @@
       return;
     }
 
-    loader.classList.remove('hidden');
+    setHidden('preview-loading', false);
 
     try {
       const rawBytes = await readRawDiskBytes(score);
@@ -956,13 +1288,16 @@
         return;
       }
 
-      score.pageCount = pdfDoc.numPages;
-      $('preview-page-count').textContent = `📄 ${pdfDoc.numPages} page${pdfDoc.numPages > 1 ? 's' : ''}`;
+      if (score.pageCount !== pdfDoc.numPages) {
+        score.pageCount = pdfDoc.numPages;
+        saveCatalogCache().catch(() => {});
+      }
+      const pcEl = $('preview-page-count');
+      if (pcEl) pcEl.textContent = `📄 ${pdfDoc.numPages} page${pdfDoc.numPages > 1 ? 's' : ''}`;
 
       const page1 = await pdfDoc.getPage(1);
       const unscaled = page1.getViewport({ scale: 1 });
-      const targetWidth = 860;
-      const scale = targetWidth / unscaled.width;
+      const scale = 860 / unscaled.width;
       const viewport = page1.getViewport({ scale });
 
       const off = document.createElement('canvas');
@@ -981,7 +1316,6 @@
       canvas.height = off.height;
       ctx.drawImage(off, 0, 0);
 
-      // Mise en cache LRU (max 45 aperçus)
       if (state.previewCache.size >= 45) {
         const oldestKey = state.previewCache.keys().next().value;
         state.previewCache.delete(oldestKey);
@@ -993,38 +1327,34 @@
         height: off.height
       });
     } catch (err) {
-      console.error('Erreur aperçu PDF:', err);
-      if (token === state.previewTaskToken) {
-        showToast('Impossible de prévisualiser ce fichier PDF');
-      }
+      console.warn('Aperçu différé:', err);
     } finally {
       if (token === state.previewTaskToken) {
-        loader.classList.add('hidden');
+        setHidden('preview-loading', true);
       }
     }
   }
 
-  /* -------------------- ACTIONS PROFIL SUR UNE PARTITION -------------------- */
+  /* -------------------- FAVORIS PAR PROFIL -------------------- */
   function toggleFavorite(scoreId) {
     const prof = getActiveProfile();
-    if (prof.favorites[scoreId]) {
-      delete prof.favorites[scoreId];
-    } else {
-      prof.favorites[scoreId] = true;
-    }
+    if (prof.favorites[scoreId]) delete prof.favorites[scoreId];
+    else prof.favorites[scoreId] = true;
+
     saveAppState(true);
     updateCountsUI();
 
     if (state.activeTab === 'favorites') {
       applyFiltersAndRenderList(false);
     } else {
-      // Mise à jour légère de l'étoile dans le DOM
       document.querySelectorAll('.score-item').forEach((el) => {
         if (el.dataset.id === scoreId) {
           const btn = el.querySelector('.score-fav-btn');
           const fav = !!prof.favorites[scoreId];
-          btn.classList.toggle('is-fav', fav);
-          btn.textContent = fav ? '★' : '☆';
+          if (btn) {
+            btn.classList.toggle('is-fav', fav);
+            btn.textContent = fav ? '★' : '☆';
+          }
         }
       });
     }
@@ -1040,23 +1370,26 @@
 
   /* -------------------- LECTEUR PLEIN ÉCRAN & WAKE LOCK -------------------- */
   async function acquireWakeLock() {
+    if (!getProfSettings().keepScreenAwake) {
+      await releaseWakeLock();
+      setHidden('wakelock-indicator', true);
+      return;
+    }
     if ('wakeLock' in navigator) {
       try {
         state.reader.wakeLock = await navigator.wakeLock.request('screen');
-        $('wakelock-indicator').classList.remove('hidden');
+        setHidden('wakelock-indicator', false);
       } catch (_) {
-        $('wakelock-indicator').classList.add('hidden');
+        setHidden('wakelock-indicator', true);
       }
     } else {
-      $('wakelock-indicator').classList.add('hidden');
+      setHidden('wakelock-indicator', true);
     }
   }
 
   async function releaseWakeLock() {
     if (state.reader.wakeLock) {
-      try {
-        await state.reader.wakeLock.release();
-      } catch (_) {}
+      try { await state.reader.wakeLock.release(); } catch (_) {}
       state.reader.wakeLock = null;
     }
   }
@@ -1066,7 +1399,6 @@
     if (!score) return;
 
     try {
-      // 1. Vérifier si nous avons une base PDF vierge + traits vectoriels éditables
       const savedStrokesRec = await dbGet('strokes', score.id);
       const savedCleanBytes = await dbGet('cleanPdfs', score.id);
 
@@ -1074,7 +1406,8 @@
       let initialStrokes = {};
 
       if (savedCleanBytes && savedStrokesRec && savedStrokesRec.pages) {
-        pdfBytesToDisplay = new Uint8Array(savedCleanBytes.slice(0));
+        const rawClean = savedCleanBytes instanceof Uint8Array ? savedCleanBytes : new Uint8Array(savedCleanBytes);
+        pdfBytesToDisplay = new Uint8Array(rawClean.slice(0));
         initialStrokes = cloneStrokesMap(savedStrokesRec.pages);
       } else {
         pdfBytesToDisplay = await readRawDiskBytes(score);
@@ -1084,46 +1417,55 @@
       const loadingTask = window.pdfjsLib.getDocument({ data: pdfBytesToDisplay.slice(0) });
       const pdfDoc = await loadingTask.promise;
 
+      const prof = getActiveProfile();
+      const s = prof.settings;
+      const prevSession = prof.recentOpened[score.id];
+      const startPage = (s.resumeLastPage && prevSession?.lastPage && prevSession.lastPage <= pdfDoc.numPages)
+        ? prevSession.lastPage
+        : 1;
+
       state.reader.score = score;
       state.reader.pdfDoc = pdfDoc;
       state.reader.baseBytes = pdfBytesToDisplay;
       state.reader.pageCount = pdfDoc.numPages;
-      state.reader.pageNum = 1;
+      state.reader.pageNum = startPage;
       state.reader.zoomFactor = 1.0;
       state.reader.strokesByPage = initialStrokes;
       state.reader.undoByPage = {};
       state.reader.redoByPage = {};
       state.reader.dirty = false;
-      state.reader.pageBitmapCache.clear();
       state.reader.isOpen = true;
+      closeActiveTextEditor(false);
 
       score.pageCount = pdfDoc.numPages;
-
-      // Enregistrer dans l'historique "Consultés récemment" du profil actif
-      const prof = getActiveProfile();
-      prof.recentOpened[score.id] = { ts: Date.now(), lastPage: 1 };
+      prof.recentOpened[score.id] = { ts: Date.now(), lastPage: startPage };
       saveAppState(true);
 
-      // Basculer l'écran vers le lecteur
-      $('library-view').classList.remove('active');
-      $('reader-view').classList.add('active');
+      toggleClass('library-view', 'active', false);
+      toggleClass('reader-view', 'active', true);
 
-      $('reader-title').textContent = score.name;
-      $('reader-page-total').textContent = pdfDoc.numPages;
-      $('page-slider').max = pdfDoc.numPages;
-      $('page-slider').value = 1;
-      $('page-slider-val').textContent = '1';
+      const rt = $('reader-title');
+      if (rt) rt.textContent = score.name;
+      const rpt = $('reader-page-total');
+      if (rpt) rpt.textContent = pdfDoc.numPages;
+      const ps = $('page-slider');
+      if (ps) {
+        ps.max = pdfDoc.numPages;
+        ps.value = startPage;
+      }
+      const psv = $('page-slider-val');
+      if (psv) psv.textContent = String(startPage);
 
       updateReaderFavUI();
       updateReaderToolUI();
       updateDirtyUI();
-      setToolbarCollapsed(false);
+      setToolbarCollapsed(!!s.autoCollapseToolbar, false);
 
       await acquireWakeLock();
       await renderCurrentReaderPage();
     } catch (err) {
       console.error('Erreur ouverture partition:', err);
-      showToast("Erreur lors de l'ouverture du PDF");
+      showToast("Impossible d'ouvrir ce fichier PDF");
     }
   }
 
@@ -1132,48 +1474,51 @@
     const prof = getActiveProfile();
     const isFav = !!prof.favorites[state.reader.score.id];
     const btn = $('btn-reader-fav');
-    btn.textContent = isFav ? '★' : '☆';
-    btn.style.color = isFav ? 'var(--gold)' : 'var(--text-main)';
+    if (btn) {
+      btn.textContent = isFav ? '★' : '☆';
+      btn.style.color = isFav ? 'var(--gold)' : 'var(--text-main)';
+    }
   }
 
-  function setToolbarCollapsed(collapsed) {
+  function setToolbarCollapsed(collapsed, rerender = true) {
     state.reader.toolbarCollapsed = collapsed;
-    $('reader-toolbar').classList.toggle('hidden', collapsed);
-    $('floating-pupitre-pill').classList.toggle('hidden', !collapsed);
-    $('ink-palette-popover').classList.add('hidden');
-    $('page-jump-popover').classList.add('hidden');
-    if (state.reader.isOpen) {
+    setHidden('reader-toolbar', collapsed);
+    setHidden('floating-pupitre-pill', !collapsed);
+    setHidden('ink-palette-popover', true);
+    setHidden('page-jump-popover', true);
+    if (rerender && state.reader.isOpen) {
       renderCurrentReaderPage();
     }
   }
 
   async function requestCloseReader() {
+    commitActiveTextEditor();
     if (!state.reader.dirty) {
       return finalizeCloseReader();
     }
-    if (state.appData.prefs.autoSaveOnExit) {
+    if (getProfSettings().autoSaveOnExit) {
       const ok = await saveAnnotationsOverwrite();
       if (ok) return finalizeCloseReader();
       return;
     }
-    $('modal-unsaved').classList.remove('hidden');
+    setHidden('modal-unsaved', false);
   }
 
   async function finalizeCloseReader() {
-    $('modal-unsaved').classList.add('hidden');
-    $('ink-palette-popover').classList.add('hidden');
-    $('page-jump-popover').classList.add('hidden');
+    closeActiveTextEditor(false);
+    setHidden('modal-unsaved', true);
+    setHidden('ink-palette-popover', true);
+    setHidden('page-jump-popover', true);
 
     if (state.reader.pdfDoc) {
       try { state.reader.pdfDoc.destroy(); } catch (_) {}
     }
     state.reader.pdfDoc = null;
-    state.reader.pageBitmapCache.clear();
     state.reader.isOpen = false;
     await releaseWakeLock();
 
-    $('reader-view').classList.remove('active');
-    $('library-view').classList.add('active');
+    toggleClass('reader-view', 'active', false);
+    toggleClass('library-view', 'active', true);
 
     applyFiltersAndRenderList(false);
     if (state.selectedScoreId) {
@@ -1191,27 +1536,32 @@
     const token = ++state.reader.renderToken;
     const pageNum = state.reader.pageNum;
 
-    $('reader-page-num').textContent = pageNum;
-    $('pill-page-text').textContent = `${pageNum} / ${state.reader.pageCount}`;
-    $('page-slider').value = pageNum;
-    $('page-slider-val').textContent = pageNum;
-    $('btn-prev-page').disabled = pageNum <= 1;
-    $('btn-next-page').disabled = pageNum >= state.reader.pageCount;
+    const rpn = $('reader-page-num');
+    if (rpn) rpn.textContent = pageNum;
+    const ppt = $('pill-page-text');
+    if (ppt) ppt.textContent = `${pageNum} / ${state.reader.pageCount}`;
+    const ps = $('page-slider');
+    if (ps) ps.value = pageNum;
+    const psv = $('page-slider-val');
+    if (psv) psv.textContent = pageNum;
+
+    const bPrev = $('btn-prev-page');
+    if (bPrev) bPrev.disabled = pageNum <= 1;
+    const bNext = $('btn-next-page');
+    if (bNext) bNext.disabled = pageNum >= state.reader.pageCount;
 
     const stage = $('reader-stage');
-    const availW = Math.max(280, stage.clientWidth - 20);
-    const availH = Math.max(280, stage.clientHeight - 20);
+    const availW = Math.max(280, stage.clientWidth - 18);
+    const availH = Math.max(280, stage.clientHeight - 18);
 
     const page = await state.reader.pdfDoc.getPage(pageNum);
     if (token !== state.reader.renderToken) return;
 
     const baseVp = page.getViewport({ scale: 1 });
-    let fitScale;
-    if (state.appData.prefs.fitMode === 'width') {
-      fitScale = availW / baseVp.width;
-    } else {
-      fitScale = Math.min(availW / baseVp.width, availH / baseVp.height);
-    }
+    const fitMode = getProfSettings().fitMode;
+    const fitScale = fitMode === 'width'
+      ? availW / baseVp.width
+      : Math.min(availW / baseVp.width, availH / baseVp.height);
 
     const cssScale = fitScale * state.reader.zoomFactor;
     const cssWidth = Math.round(baseVp.width * cssScale);
@@ -1220,7 +1570,6 @@
     const dpr = Math.min(window.devicePixelRatio || 1, 2.2);
     const renderVp = page.getViewport({ scale: cssScale * dpr });
 
-    // Rendu hors-écran pour éviter tout flash blanc lors du passage de page à la pédale
     const off = document.createElement('canvas');
     off.width = Math.round(renderVp.width);
     off.height = Math.round(renderVp.height);
@@ -1246,7 +1595,6 @@
     pdfCanvas.style.height = `${cssHeight}px`;
     pdfCanvas.getContext('2d').drawImage(off, 0, 0);
 
-    // Dimensionner les calques d'encre S Pen à la même résolution haute-densité
     for (const cid of ['ink-canvas', 'active-stroke-canvas']) {
       const c = $(cid);
       c.width = off.width;
@@ -1255,16 +1603,22 @@
       c.style.height = `${cssHeight}px`;
     }
 
-    $('zoom-label').textContent = `${Math.round(state.reader.zoomFactor * 100)}%`;
+    const zl = $('zoom-label');
+    if (zl) zl.textContent = `${Math.round(state.reader.zoomFactor * 100)}%`;
+
+    if (state.reader.textEditor.active) {
+      refreshTextEditorPositionAndStyle();
+    }
+
     redrawPageStrokes();
     updateUndoRedoButtons();
-
-    // Remonter en haut de la page lors d'un tourne-page en mode ajusté largeur
     stage.scrollTop = 0;
   }
 
   function goToPage(targetPage, fromPedalSide = null) {
     if (!state.reader.isOpen || !state.reader.pdfDoc) return;
+    commitActiveTextEditor();
+
     const clamped = Math.max(1, Math.min(state.reader.pageCount, targetPage));
     if (clamped === state.reader.pageNum) return;
 
@@ -1272,21 +1626,20 @@
     const prof = getActiveProfile();
     if (state.reader.score && prof.recentOpened[state.reader.score.id]) {
       prof.recentOpened[state.reader.score.id].lastPage = clamped;
+      saveAppState(false);
     }
 
     if (fromPedalSide) {
-      triggerPedalFlash(fromPedalSide);
+      const el = fromPedalSide === 'left' ? $('pedal-flash-left') : $('pedal-flash-right');
+      if (el) {
+        el.classList.add('show');
+        setTimeout(() => el.classList.remove('show'), 220);
+      }
     }
     renderCurrentReaderPage();
   }
 
-  function triggerPedalFlash(side) {
-    const el = side === 'left' ? $('pedal-flash-left') : $('pedal-flash-right');
-    el.classList.add('show');
-    setTimeout(() => el.classList.remove('show'), 220);
-  }
-
-  /* -------------------- DESSIN S PEN, SURLIGNEUR & GOMME VECTORIELLE -------------------- */
+  /* -------------------- RENDU STYLO, SURLIGNEUR & TEXTE CLAVIER -------------------- */
   function drawSmoothStrokePath(ctx, points, wPx, hPx) {
     if (!points || points.length === 0) return;
     ctx.beginPath();
@@ -1309,17 +1662,50 @@
     ctx.lineTo(last[0] * wPx, last[1] * hPx);
   }
 
-  function renderStrokeListOntoCanvas(ctx, strokes, wPx, hPx) {
+  function buildTextFontString(st, wPx) {
+    const fontPx = Math.max(8, (st.sizeNorm || 0.022) * wPx);
+    const weight = st.bold ? '700' : '500';
+    const style = st.italic ? 'italic' : 'normal';
+    return {
+      fontPx,
+      fontStr: `${style} ${weight} ${fontPx}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`
+    };
+  }
+
+  function renderStrokeListOntoCanvas(ctx, strokes, wPx, hPx, skipIndex = -1) {
     ctx.clearRect(0, 0, wPx, hPx);
     if (!Array.isArray(strokes)) return;
 
-    for (const st of strokes) {
+    for (let idx = 0; idx < strokes.length; idx++) {
+      if (idx === skipIndex) continue;
+      const st = strokes[idx];
+      if (!st) continue;
+
+      if (st.tool === 'text') {
+        if (!st.text) continue;
+        ctx.save();
+        const { fontPx, fontStr } = buildTextFontString(st, wPx);
+        ctx.font = fontStr;
+        ctx.fillStyle = st.color || '#111827';
+        ctx.textBaseline = 'top';
+        ctx.globalAlpha = 1.0;
+        const lines = String(st.text).split('\n');
+        const lineHeight = fontPx * 1.24;
+        const startX = (st.x || 0) * wPx;
+        const startY = (st.y || 0) * hPx;
+        for (let li = 0; li < lines.length; li++) {
+          ctx.fillText(lines[li], startX, startY + li * lineHeight);
+        }
+        ctx.restore();
+        continue;
+      }
+
       ctx.save();
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      ctx.strokeStyle = st.color;
-      ctx.lineWidth = Math.max(1, st.widthNorm * wPx);
-      ctx.globalAlpha = st.opacity ?? (st.tool === 'highlighter' ? 0.36 : 1.0);
+      ctx.strokeStyle = st.color || '#111827';
+      ctx.lineWidth = Math.max(1, (st.widthNorm || 0.003) * wPx);
+      ctx.globalAlpha = st.opacity ?? (st.tool === 'highlighter' ? 0.35 : 1.0);
       drawSmoothStrokePath(ctx, st.points, wPx, hPx);
       ctx.stroke();
       ctx.restore();
@@ -1328,19 +1714,238 @@
 
   function redrawPageStrokes() {
     const inkCanvas = $('ink-canvas');
+    if (!inkCanvas) return;
     const ctx = inkCanvas.getContext('2d');
     const list = state.reader.strokesByPage[state.reader.pageNum] || [];
-    renderStrokeListOntoCanvas(ctx, list, inkCanvas.width, inkCanvas.height);
+    const skipIdx = state.reader.textEditor.active ? state.reader.textEditor.editingIndex : -1;
+    renderStrokeListOntoCanvas(ctx, list, inkCanvas.width, inkCanvas.height, skipIdx);
 
     const activeCanvas = $('active-stroke-canvas');
-    activeCanvas.getContext('2d').clearRect(0, 0, activeCanvas.width, activeCanvas.height);
+    if (activeCanvas) {
+      activeCanvas.getContext('2d').clearRect(0, 0, activeCanvas.width, activeCanvas.height);
+    }
   }
 
+  /* Boîte englobante normalisée [0..1] d'une annotation Texte (pour clic d'édition & Gomme) */
+  function getTextItemBoundsNorm(st) {
+    const inkCanvas = $('ink-canvas');
+    const wPx = (inkCanvas && inkCanvas.width) ? inkCanvas.width : 1000;
+    const hPx = (inkCanvas && inkCanvas.height) ? inkCanvas.height : 1414;
+    const ctx = inkCanvas ? inkCanvas.getContext('2d') : null;
+
+    const { fontPx, fontStr } = buildTextFontString(st, wPx);
+    const lines = String(st.text || '').split('\n');
+    let maxLineW = fontPx * 1.5;
+
+    if (ctx) {
+      ctx.save();
+      ctx.font = fontStr;
+      for (const line of lines) {
+        const m = ctx.measureText(line || ' ').width;
+        if (m > maxLineW) maxLineW = m;
+      }
+      ctx.restore();
+    } else {
+      for (const line of lines) {
+        maxLineW = Math.max(maxLineW, line.length * fontPx * 0.58);
+      }
+    }
+
+    const totalH = Math.max(fontPx, lines.length * fontPx * 1.24);
+    const x0 = st.x || 0;
+    const y0 = st.y || 0;
+    return {
+      x0,
+      y0,
+      x1: Math.min(1, x0 + maxLineW / wPx),
+      y1: Math.min(1, y0 + totalH / hPx)
+    };
+  }
+
+  function findTextAnnotationAt(xNorm, yNorm) {
+    const list = state.reader.strokesByPage[state.reader.pageNum] || [];
+    const pad = 0.008;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const st = list[i];
+      if (st && st.tool === 'text' && st.text) {
+        const b = getTextItemBoundsNorm(st);
+        if (xNorm >= b.x0 - pad && xNorm <= b.x1 + pad && yNorm >= b.y0 - pad && yNorm <= b.y1 + pad) {
+          return i;
+        }
+      }
+    }
+    return -1;
+  }
+
+  /* -------------------- ÉDITEUR DE TEXTE AU CLAVIER SUR LA PARTITION -------------------- */
+  function openTextEditorAt(xNorm, yNorm, existingIdx = -1) {
+    if (state.reader.textEditor.active) {
+      commitActiveTextEditor();
+    }
+
+    const s = getProfSettings();
+    const p = state.reader.pageNum;
+    const list = state.reader.strokesByPage[p] || [];
+
+    let initText = '';
+    let x = Math.max(0.02, Math.min(0.84, xNorm));
+    let y = Math.max(0.02, Math.min(0.90, yNorm));
+    let originalItem = null;
+
+    if (existingIdx >= 0 && list[existingIdx] && list[existingIdx].tool === 'text') {
+      const item = list[existingIdx];
+      originalItem = JSON.parse(JSON.stringify(item));
+      initText = item.text || '';
+      x = item.x;
+      y = item.y;
+      s.textColor = item.color || s.textColor;
+      s.textSize = item.sizeNorm || s.textSize;
+      s.textBold = !!item.bold;
+      s.textItalic = !!item.italic;
+      updateReaderToolUI();
+    }
+
+    state.reader.textEditor.active = true;
+    state.reader.textEditor.editingIndex = existingIdx;
+    state.reader.textEditor.xNorm = x;
+    state.reader.textEditor.yNorm = y;
+    state.reader.textEditor.originalItem = originalItem;
+
+    const input = $('sheet-text-input');
+    setHidden('text-editor-overlay', false);
+    if (input) {
+      input.value = initText;
+      autoResizeTextInput();
+    }
+
+    refreshTextEditorPositionAndStyle();
+    redrawPageStrokes();
+
+    setTimeout(() => {
+      if (input) {
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+    }, 30);
+  }
+
+  function refreshTextEditorPositionAndStyle() {
+    const overlay = $('text-editor-overlay');
+    const input = $('sheet-text-input');
+    if (!overlay || !input || !state.reader.textEditor.active) return;
+
+    const s = getProfSettings();
+    const cw = state.reader.cssWidth || 700;
+    const ch = state.reader.cssHeight || 990;
+
+    const leftPx = Math.round(state.reader.textEditor.xNorm * cw);
+    const topPx = Math.round(state.reader.textEditor.yNorm * ch);
+
+    // Positionner la barre d'outils juste au-dessus du point d'écriture (ou en dessous si tout en haut de la page)
+    overlay.style.left = `${Math.max(4, Math.min(cw - 190, leftPx))}px`;
+    overlay.style.top = `${Math.max(4, topPx - 34)}px`;
+
+    const fontPx = Math.max(11, Math.round((s.textSize || 0.022) * cw));
+    input.style.fontSize = `${fontPx}px`;
+    input.style.color = s.textColor || '#111827';
+    input.style.fontWeight = s.textBold ? '700' : '500';
+    input.style.fontStyle = s.textItalic ? 'italic' : 'normal';
+    autoResizeTextInput();
+  }
+
+  function autoResizeTextInput() {
+    const input = $('sheet-text-input');
+    if (!input) return;
+    input.style.height = 'auto';
+    input.style.height = `${Math.max(34, input.scrollHeight + 4)}px`;
+    const lines = (input.value || '').split('\n');
+    const longest = Math.max(10, ...lines.map((l) => l.length));
+    const fontPx = parseFloat(input.style.fontSize) || 16;
+    input.style.width = `${Math.min(state.reader.cssWidth * 0.85, Math.max(185, longest * fontPx * 0.64 + 28))}px`;
+  }
+
+  function commitActiveTextEditor() {
+    const te = state.reader.textEditor;
+    if (!te.active) return;
+
+    const input = $('sheet-text-input');
+    const rawVal = input ? input.value.replace(/\s+$/g, '') : '';
+    const p = state.reader.pageNum;
+    const s = getProfSettings();
+
+    if (!state.reader.strokesByPage[p]) state.reader.strokesByPage[p] = [];
+    const list = state.reader.strokesByPage[p];
+
+    if (rawVal.trim().length > 0) {
+      const newItem = {
+        tool: 'text',
+        text: rawVal,
+        x: Number(te.xNorm.toFixed(5)),
+        y: Number(te.yNorm.toFixed(5)),
+        color: s.textColor,
+        sizeNorm: s.textSize,
+        bold: !!s.textBold,
+        italic: !!s.textItalic
+      };
+
+      if (te.editingIndex >= 0 && te.editingIndex < list.length) {
+        const changed = JSON.stringify(te.originalItem) !== JSON.stringify(newItem);
+        if (changed) {
+          // Restaurer l'original avant de prendre le snapshot Undo pour que ↶ revienne à l'état précédent
+          list[te.editingIndex] = te.originalItem;
+          pushUndoSnapshot(p);
+          state.reader.strokesByPage[p][te.editingIndex] = newItem;
+          markReaderDirty();
+        }
+      } else {
+        pushUndoSnapshot(p);
+        state.reader.strokesByPage[p].push(newItem);
+        markReaderDirty();
+      }
+    } else if (te.editingIndex >= 0 && te.editingIndex < list.length) {
+      // Texte vidé = suppression de l'annotation existante
+      list[te.editingIndex] = te.originalItem;
+      pushUndoSnapshot(p);
+      state.reader.strokesByPage[p].splice(te.editingIndex, 1);
+      markReaderDirty();
+    }
+
+    closeActiveTextEditor(true);
+  }
+
+  function deleteActiveTextEditorItem() {
+    const te = state.reader.textEditor;
+    if (!te.active) return;
+    const p = state.reader.pageNum;
+    const list = state.reader.strokesByPage[p] || [];
+    if (te.editingIndex >= 0 && te.editingIndex < list.length) {
+      list[te.editingIndex] = te.originalItem;
+      pushUndoSnapshot(p);
+      state.reader.strokesByPage[p].splice(te.editingIndex, 1);
+      markReaderDirty();
+    }
+    closeActiveTextEditor(true);
+  }
+
+  function closeActiveTextEditor(redraw = true) {
+    state.reader.textEditor.active = false;
+    state.reader.textEditor.editingIndex = -1;
+    state.reader.textEditor.originalItem = null;
+    state.reader.textEditor.dragging = null;
+    setHidden('text-editor-overlay', true);
+    const input = $('sheet-text-input');
+    if (input) input.blur();
+    if (redraw && state.reader.isOpen) {
+      redrawPageStrokes();
+    }
+  }
+
+  /* -------------------- ANNULER / RÉTABLIR & GOMME (TRAITS + TEXTE) -------------------- */
   function pushUndoSnapshot(pageNum) {
     if (!state.reader.undoByPage[pageNum]) state.reader.undoByPage[pageNum] = [];
     const current = state.reader.strokesByPage[pageNum] || [];
     state.reader.undoByPage[pageNum].push(JSON.parse(JSON.stringify(current)));
-    if (state.reader.undoByPage[pageNum].length > 40) {
+    if (state.reader.undoByPage[pageNum].length > 45) {
       state.reader.undoByPage[pageNum].shift();
     }
     state.reader.redoByPage[pageNum] = [];
@@ -1348,6 +1953,7 @@
   }
 
   function undoStroke() {
+    commitActiveTextEditor();
     const p = state.reader.pageNum;
     const stack = state.reader.undoByPage[p];
     if (!stack || stack.length === 0) return;
@@ -1362,6 +1968,7 @@
   }
 
   function redoStroke() {
+    commitActiveTextEditor();
     const p = state.reader.pageNum;
     const rStack = state.reader.redoByPage[p];
     if (!rStack || rStack.length === 0) return;
@@ -1376,6 +1983,7 @@
   }
 
   function clearCurrentPageAnnotations() {
+    closeActiveTextEditor(false);
     const p = state.reader.pageNum;
     const current = state.reader.strokesByPage[p] || [];
     if (current.length === 0) {
@@ -1386,14 +1994,16 @@
     state.reader.strokesByPage[p] = [];
     markReaderDirty();
     redrawPageStrokes();
-    $('ink-palette-popover').classList.add('hidden');
-    showToast('Annotations de la page effacées (Annuler possible)');
+    setHidden('ink-palette-popover', true);
+    showToast('Annotations de la page effacées');
   }
 
   function updateUndoRedoButtons() {
     const p = state.reader.pageNum;
-    $('btn-undo').disabled = !(state.reader.undoByPage[p] && state.reader.undoByPage[p].length > 0);
-    $('btn-redo').disabled = !(state.reader.redoByPage[p] && state.reader.redoByPage[p].length > 0);
+    const bUndo = $('btn-undo');
+    const bRedo = $('btn-redo');
+    if (bUndo) bUndo.disabled = !(state.reader.undoByPage[p] && state.reader.undoByPage[p].length > 0);
+    if (bRedo) bRedo.disabled = !(state.reader.redoByPage[p] && state.reader.redoByPage[p].length > 0);
   }
 
   function markReaderDirty() {
@@ -1402,13 +2012,12 @@
   }
 
   function updateDirtyUI() {
-    const d = state.reader.dirty;
-    $('btn-save-pdf').classList.toggle('dirty', d);
-    $('unsaved-dot').classList.toggle('hidden', !d);
-    $('pill-unsaved').classList.toggle('hidden', !d);
+    const d = !!state.reader.dirty;
+    toggleClass('btn-save-pdf', 'dirty', d);
+    setHidden('unsaved-dot', !d);
+    setHidden('pill-unsaved', !d);
   }
 
-  /* Distance point -> segment en coordonnées normalisées [0..1] pour la Gomme */
   function distToSegmentSq(px, py, ax, ay, bx, by) {
     const l2 = (bx - ax) * (bx - ax) + (by - ay) * (by - ay);
     if (l2 === 0) return (px - ax) * (px - ax) + (py - ay) * (py - ay);
@@ -1424,32 +2033,43 @@
     const list = state.reader.strokesByPage[p];
     if (!list || list.length === 0) return;
 
-    const eraserRadius = 0.014;
+    const eraserRadius = getProfSettings().eraserRadius || 0.016;
     const kept = [];
     let removedAny = false;
 
     for (const st of list) {
-      const thresh = eraserRadius + (st.widthNorm || 0.003) * 0.55;
-      const threshSq = thresh * thresh;
       let hit = false;
-      const pts = st.points || [];
-      if (pts.length === 1) {
-        const dx = pts[0][0] - xNorm;
-        const dy = pts[0][1] - yNorm;
-        if (dx * dx + dy * dy <= threshSq) hit = true;
+
+      if (st.tool === 'text') {
+        const b = getTextItemBoundsNorm(st);
+        if (
+          xNorm >= b.x0 - eraserRadius &&
+          xNorm <= b.x1 + eraserRadius &&
+          yNorm >= b.y0 - eraserRadius &&
+          yNorm <= b.y1 + eraserRadius
+        ) {
+          hit = true;
+        }
       } else {
-        for (let i = 0; i < pts.length - 1; i++) {
-          if (distToSegmentSq(xNorm, yNorm, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) <= threshSq) {
-            hit = true;
-            break;
+        const thresh = eraserRadius + (st.widthNorm || 0.003) * 0.55;
+        const threshSq = thresh * thresh;
+        const pts = st.points || [];
+        if (pts.length === 1) {
+          const dx = pts[0][0] - xNorm;
+          const dy = pts[0][1] - yNorm;
+          if (dx * dx + dy * dy <= threshSq) hit = true;
+        } else {
+          for (let i = 0; i < pts.length - 1; i++) {
+            if (distToSegmentSq(xNorm, yNorm, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) <= threshSq) {
+              hit = true;
+              break;
+            }
           }
         }
       }
-      if (hit) {
-        removedAny = true;
-      } else {
-        kept.push(st);
-      }
+
+      if (hit) removedAny = true;
+      else kept.push(st);
     }
 
     if (removedAny) {
@@ -1463,8 +2083,10 @@
     }
   }
 
+  /* -------------------- ÉVÉNEMENTS TACTILES, STYLET S PEN & CLAVIER -------------------- */
   function setupInkCanvasEvents() {
     const activeCanvas = $('active-stroke-canvas');
+    if (!activeCanvas) return;
 
     function getNormCoords(ev, rect) {
       const x = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
@@ -1474,19 +2096,43 @@
 
     activeCanvas.addEventListener('pointerdown', (e) => {
       if (!state.reader.isOpen) return;
-      $('ink-palette-popover').classList.add('hidden');
-      $('page-jump-popover').classList.add('hidden');
+      setHidden('ink-palette-popover', true);
+      setHidden('page-jump-popover', true);
 
+      // Si un éditeur texte était ouvert sur la page et qu'on touche ailleurs sur la partition, on le valide !
+      if (state.reader.textEditor.active) {
+        commitActiveTextEditor();
+      }
+
+      const s = getProfSettings();
       const isPen = e.pointerType === 'pen';
       const isTouch = e.pointerType === 'touch';
-      // Bouton latéral du S Pen ou pointe gomme
       const isSpenSideEraser = isPen && ((e.buttons & 32) !== 0 || e.button === 5);
 
-      // Si "S Pen seul" est actif, le doigt (touch) ne dessine jamais : il tourne les pages ou défile !
+      const rect = activeCanvas.getBoundingClientRect();
+      const pt = getNormCoords(e, rect);
+
+      // En outil Texte (🔤), un tap (doigt, stylet ou souris) permet de poser/modifier un texte, tout en gardant le swipe au doigt
+      if (state.reader.tool === 'text' && !isSpenSideEraser) {
+        activeCanvas.setPointerCapture(e.pointerId);
+        const stage = $('reader-stage');
+        state.reader.drawing = {
+          mode: 'text_tap',
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          startScrollLeft: stage.scrollLeft,
+          startScrollTop: stage.scrollTop,
+          normPt: pt,
+          moved: false
+        };
+        return;
+      }
+
       const shouldNavigate =
-        (state.appData.prefs.sPenOnly && isTouch) ||
+        (s.sPenOnly && isTouch) ||
         (!isPen && state.reader.tool === 'nav') ||
-        (!state.appData.prefs.sPenOnly && state.reader.tool === 'nav');
+        (!s.sPenOnly && state.reader.tool === 'nav');
 
       activeCanvas.setPointerCapture(e.pointerId);
 
@@ -1499,15 +2145,13 @@
           startY: e.clientY,
           startScrollLeft: stage.scrollLeft,
           startScrollTop: stage.scrollTop,
+          normPt: pt,
           moved: false
         };
         return;
       }
 
       e.preventDefault();
-      const rect = activeCanvas.getBoundingClientRect();
-      const pt = getNormCoords(e, rect);
-
       const effectiveTool = isSpenSideEraser ? 'eraser' : state.reader.tool;
 
       if (effectiveTool === 'eraser') {
@@ -1525,9 +2169,9 @@
       const isHl = effectiveTool === 'highlighter';
       const stroke = {
         tool: isHl ? 'highlighter' : 'pen',
-        color: isHl ? state.appData.prefs.hlColor : state.appData.prefs.penColor,
-        widthNorm: isHl ? state.appData.prefs.hlWidth : state.appData.prefs.penWidth,
-        opacity: isHl ? 0.36 : 1.0,
+        color: isHl ? s.hlColor : s.penColor,
+        widthNorm: isHl ? s.hlWidth : s.penWidth,
+        opacity: isHl ? s.hlOpacity : 1.0,
         points: [pt]
       };
 
@@ -1545,11 +2189,10 @@
       const d = state.reader.drawing;
       if (!d || d.pointerId !== e.pointerId) return;
 
-      if (d.mode === 'gesture') {
+      if (d.mode === 'gesture' || d.mode === 'text_tap') {
         const dx = e.clientX - d.startX;
         const dy = e.clientY - d.startY;
-        if (Math.abs(dx) > 8 || Math.abs(dy) > 8) d.moved = true;
-        // Défilement fluide au doigt quand la partition est zoomée ou ajustée en largeur
+        if (Math.abs(dx) > 9 || Math.abs(dy) > 9) d.moved = true;
         const stage = $('reader-stage');
         if (stage.scrollHeight > stage.clientHeight || stage.scrollWidth > stage.clientWidth) {
           stage.scrollLeft = d.startScrollLeft - dx;
@@ -1575,9 +2218,7 @@
           const pt = getNormCoords(ev, d.rect);
           const prev = pts[pts.length - 1];
           const distSq = (pt[0] - prev[0]) ** 2 + (pt[1] - prev[1]) ** 2;
-          if (distSq > 0.0000008) {
-            pts.push(pt);
-          }
+          if (distSq > 0.0000008) pts.push(pt);
         }
         renderActivePreviewStroke(d.stroke);
       }
@@ -1588,24 +2229,50 @@
       if (!d || d.pointerId !== e.pointerId) return;
       state.reader.drawing = null;
 
+      const s = getProfSettings();
+
+      if (d.mode === 'text_tap') {
+        const dx = e.clientX - d.startX;
+        const dy = e.clientY - d.startY;
+        if (s.swipeTurn && state.reader.zoomFactor <= 1.05 && Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+          if (dx < 0) goToPage(state.reader.pageNum + 1, 'right');
+          else goToPage(state.reader.pageNum - 1, 'left');
+          return;
+        }
+        if (!d.moved) {
+          const hitIdx = findTextAnnotationAt(d.normPt[0], d.normPt[1]);
+          openTextEditorAt(d.normPt[0], d.normPt[1], hitIdx);
+        }
+        return;
+      }
+
       if (d.mode === 'gesture') {
         const dx = e.clientX - d.startX;
         const dy = e.clientY - d.startY;
 
-        // Balayage horizontal (Swipe gauche / droite au doigt) pour tourner la page
-        if (state.reader.zoomFactor <= 1.05 && Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+        if (s.swipeTurn && state.reader.zoomFactor <= 1.05 && Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.35) {
           if (dx < 0) goToPage(state.reader.pageNum + 1, 'right');
           else goToPage(state.reader.pageNum - 1, 'left');
           return;
         }
 
-        // Tap rapide sur les marges gauche/droite (14%) au doigt
-        if (!d.moved && state.appData.pedal.tapMargins) {
-          const vw = window.innerWidth;
-          if (e.clientX < vw * 0.14) {
-            goToPage(state.reader.pageNum - 1, 'left');
-          } else if (e.clientX > vw * 0.86) {
-            goToPage(state.reader.pageNum + 1, 'right');
+        if (!d.moved) {
+          // Double-tap sur un texte existant pour l'éditer rapidement même sans être sur l'outil 🔤
+          const now = Date.now();
+          if (now - state.reader.lastTapTime < 340 && d.normPt) {
+            const hitIdx = findTextAnnotationAt(d.normPt[0], d.normPt[1]);
+            if (hitIdx >= 0) {
+              openTextEditorAt(d.normPt[0], d.normPt[1], hitIdx);
+              state.reader.lastTapTime = 0;
+              return;
+            }
+          }
+          state.reader.lastTapTime = now;
+
+          if (s.tapMargins) {
+            const vw = window.innerWidth;
+            if (e.clientX < vw * 0.14) goToPage(state.reader.pageNum - 1, 'left');
+            else if (e.clientX > vw * 0.86) goToPage(state.reader.pageNum + 1, 'right');
           }
         }
         return;
@@ -1624,10 +2291,49 @@
 
     activeCanvas.addEventListener('pointerup', finishPointer);
     activeCanvas.addEventListener('pointercancel', finishPointer);
+
+    // Déplacement libre (drag) de la zone de texte clavier via "✥ Déplacer"
+    const dragHandle = $('text-drag-handle');
+    if (dragHandle) {
+      dragHandle.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        dragHandle.setPointerCapture(e.pointerId);
+        state.reader.textEditor.dragging = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          origXNorm: state.reader.textEditor.xNorm,
+          origYNorm: state.reader.textEditor.yNorm
+        };
+      });
+      dragHandle.addEventListener('pointermove', (e) => {
+        const dr = state.reader.textEditor.dragging;
+        if (!dr || dr.pointerId !== e.pointerId) return;
+        e.stopPropagation();
+        e.preventDefault();
+        const cw = state.reader.cssWidth || 700;
+        const ch = state.reader.cssHeight || 990;
+        const dxNorm = (e.clientX - dr.startX) / cw;
+        const dyNorm = (e.clientY - dr.startY) / ch;
+        state.reader.textEditor.xNorm = Math.max(0.01, Math.min(0.92, dr.origXNorm + dxNorm));
+        state.reader.textEditor.yNorm = Math.max(0.01, Math.min(0.95, dr.origYNorm + dyNorm));
+        refreshTextEditorPositionAndStyle();
+      });
+      const endDrag = (e) => {
+        const dr = state.reader.textEditor.dragging;
+        if (dr && dr.pointerId === e.pointerId) {
+          state.reader.textEditor.dragging = null;
+        }
+      };
+      dragHandle.addEventListener('pointerup', endDrag);
+      dragHandle.addEventListener('pointercancel', endDrag);
+    }
   }
 
   function renderActivePreviewStroke(stroke) {
     const c = $('active-stroke-canvas');
+    if (!c) return;
     const ctx = c.getContext('2d');
     ctx.clearRect(0, 0, c.width, c.height);
     ctx.save();
@@ -1635,38 +2341,38 @@
     ctx.lineJoin = 'round';
     ctx.strokeStyle = stroke.color;
     ctx.lineWidth = Math.max(1, stroke.widthNorm * c.width);
-    ctx.globalAlpha = 1.0; // L'opacité uniforme est gérée par le style CSS du calque actif
+    ctx.globalAlpha = 1.0;
     drawSmoothStrokePath(ctx, stroke.points, c.width, c.height);
     ctx.stroke();
     ctx.restore();
   }
 
-  /* -------------------- ENREGISTREMENT & ÉCRASEMENT DU FICHIER PDF -------------------- */
+  /* -------------------- ENREGISTREMENT & ÉCRASEMENT DU FICHIER PDF (CORRIGÉ SANS ERREUR CLASSLIST) -------------------- */
   async function saveAnnotationsOverwrite() {
+    commitActiveTextEditor();
     const score = state.reader.score;
     if (!score || !window.PDFLib) return false;
 
     const saveBtn = $('btn-save-pdf');
-    const origLabel = saveBtn.innerHTML;
-    saveBtn.disabled = true;
-    saveBtn.textContent = '⏳ Écriture PDF…';
+    const saveLabel = $('save-btn-label');
+    if (saveBtn) saveBtn.disabled = true;
+    if (saveLabel) saveLabel.textContent = '⏳ Écriture…';
 
     try {
       const { PDFDocument, degrees, BlendMode } = window.PDFLib;
 
-      // 1. Conserver la base vierge dans IndexedDB lors de la toute première annotation
-      //    afin que la gomme puisse toujours effacer des traits anciens sans toucher aux portées !
       let cleanBase = await dbGet('cleanPdfs', score.id);
       if (!cleanBase) {
         cleanBase = new Uint8Array(state.reader.baseBytes.slice(0));
         await dbPut('cleanPdfs', score.id, cleanBase);
+      } else if (!(cleanBase instanceof Uint8Array)) {
+        cleanBase = new Uint8Array(cleanBase);
       }
 
       const hasStrokes = hasAnyStrokesInMap(state.reader.strokesByPage);
       let finalPdfBytes;
 
       if (!hasStrokes) {
-        // Si l'utilisateur a tout gommé, on restaure exactement le PDF d'origine immaculé !
         finalPdfBytes = new Uint8Array(cleanBase.slice(0));
         await dbDelete('strokes', score.id);
         delete state.appData.annotatedIds[score.id];
@@ -1686,8 +2392,7 @@
           const viewW = (rot === 90 || rot === 270) ? crop.height : crop.width;
           const viewH = (rot === 90 || rot === 270) ? crop.width : crop.height;
 
-          // Rendu vectoriel haute définition (2.2x) sur calque PNG transparent
-          const exportScale = 2.2;
+          const exportScale = 2.3;
           const off = document.createElement('canvas');
           off.width = Math.max(1, Math.round(viewW * exportScale));
           off.height = Math.max(1, Math.round(viewH * exportScale));
@@ -1707,29 +2412,11 @@
           if (rot === 0) {
             Object.assign(drawOpts, { x: crop.x, y: crop.y, width: crop.width, height: crop.height });
           } else if (rot === 90) {
-            Object.assign(drawOpts, {
-              x: crop.x + crop.width,
-              y: crop.y,
-              width: crop.height,
-              height: crop.width,
-              rotate: degrees(90)
-            });
+            Object.assign(drawOpts, { x: crop.x + crop.width, y: crop.y, width: crop.height, height: crop.width, rotate: degrees(90) });
           } else if (rot === 180) {
-            Object.assign(drawOpts, {
-              x: crop.x + crop.width,
-              y: crop.y + crop.height,
-              width: crop.width,
-              height: crop.height,
-              rotate: degrees(180)
-            });
+            Object.assign(drawOpts, { x: crop.x + crop.width, y: crop.y + crop.height, width: crop.width, height: crop.height, rotate: degrees(180) });
           } else if (rot === 270) {
-            Object.assign(drawOpts, {
-              x: crop.x,
-              y: crop.y + crop.height,
-              width: crop.height,
-              height: crop.width,
-              rotate: degrees(-90)
-            });
+            Object.assign(drawOpts, { x: crop.x, y: crop.y + crop.height, width: crop.height, height: crop.width, rotate: degrees(-90) });
           }
 
           pdfPage.drawImage(pngImg, drawOpts);
@@ -1745,35 +2432,44 @@
       }
 
       if (!finalPdfBytes || finalPdfBytes.byteLength < 100) {
-        throw new Error('Flux PDF généré invalide — fichier original préservé');
+        throw new Error('Flux PDF invalide — fichier original préservé');
       }
 
-      // 2. Écrasement direct du fichier PDF original (aucun doublon créé)
-      if (state.dirMode === 'fsa' && score.handle) {
-        let perm = await score.handle.queryPermission({ mode: 'readwrite' });
-        if (perm !== 'granted') {
-          perm = await score.handle.requestPermission({ mode: 'readwrite' });
-        }
-        if (perm !== 'granted') {
-          throw new Error('Permission d\'écriture refusée sur le fichier PDF');
-        }
-        const writable = await score.handle.createWritable();
+      // Écrasement direct sur le stockage local de la tablette
+      const liveHandle = (state.dirMode === 'fsa' || state.dirMode === 'cached_fsa')
+        ? await ensureLiveFileWriteHandle(score)
+        : null;
+
+      if (liveHandle) {
+        const writable = await liveHandle.createWritable();
         await writable.write(finalPdfBytes);
         await writable.close();
 
-        const updatedFile = await score.handle.getFile();
+        const updatedFile = await liveHandle.getFile();
         score.lastModified = updatedFile.lastModified;
         score.size = updatedFile.size;
-        showToast('Enregistré en écrasant le fichier PDF original ✓');
+        if (finalPdfBytes.byteLength <= MAX_CACHED_PDF_BYTES) {
+          await dbPut('pdfCache', score.id, {
+            lastModified: score.lastModified,
+            bytes: new Uint8Array(finalPdfBytes.slice(0))
+          });
+        }
+        await saveCatalogCache();
+        showToast('Enregistré ✓');
       } else if (state.dirMode === 'demo') {
         score.memoryBytes = new Uint8Array(finalPdfBytes.slice(0));
         score.lastModified = Date.now();
         score.size = finalPdfBytes.byteLength;
-        showToast('Partition de démo annotée et mise à jour ✓');
+        showToast('Partition de démo enregistrée ✓');
       } else {
-        // Fallback navigateur sans showDirectoryPicker : mise à jour mémoire + téléchargement
         score.memoryBytes = new Uint8Array(finalPdfBytes.slice(0));
         score.lastModified = Date.now();
+        if (finalPdfBytes.byteLength <= MAX_CACHED_PDF_BYTES) {
+          await dbPut('pdfCache', score.id, {
+            lastModified: score.lastModified,
+            bytes: new Uint8Array(finalPdfBytes.slice(0))
+          });
+        }
         const blob = new Blob([finalPdfBytes], { type: 'application/pdf' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -1781,7 +2477,7 @@
         a.download = score.fileName;
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 3000);
-        showToast('PDF annoté téléchargé (navigateur en mode lecture seule)');
+        showToast('PDF annoté téléchargé ✓');
       }
 
       state.previewCache.delete(score.id);
@@ -1790,23 +2486,64 @@
       await saveAppState(true);
       return true;
     } catch (err) {
-      console.error('Erreur écrasement PDF:', err);
+      console.error('Erreur enregistrement PDF:', err);
       showToast(`Erreur d'enregistrement : ${err.message || 'accès refusé'}`);
       return false;
     } finally {
-      saveBtn.disabled = false;
-      saveBtn.innerHTML = origLabel;
+      if (saveBtn) saveBtn.disabled = false;
+      if (saveLabel) saveLabel.textContent = '💾 Enregistrer';
       updateDirtyUI();
     }
   }
 
-  /* -------------------- BARRE D'OUTILS S PEN & COULEURS -------------------- */
-  function updateReaderToolUI() {
-    const prefs = state.appData.prefs;
-    $('btn-spen-only').classList.toggle('active', prefs.sPenOnly);
-    $('tool-nav').classList.toggle('hidden', prefs.sPenOnly);
+  /* -------------------- PALETTE 20 COULEURS & CURSEURS CONTINUS -------------------- */
+  function build20ColorsGrid() {
+    const grid = $('palette-swatches-grid');
+    if (!grid) return;
+    grid.innerHTML = '';
+    for (const c of ANNOTATION_COLORS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'swatch-20';
+      btn.dataset.color = c.hex;
+      btn.style.background = c.hex;
+      btn.title = c.name;
+      btn.addEventListener('click', () => applyPickedColor(c.hex));
+      grid.appendChild(btn);
+    }
+  }
 
-    if (prefs.sPenOnly && state.reader.tool === 'nav') {
+  function getActiveToolColor() {
+    const s = getProfSettings();
+    if (state.reader.tool === 'highlighter') return s.hlColor;
+    if (state.reader.tool === 'text') return s.textColor;
+    return s.penColor;
+  }
+
+  function applyPickedColor(hex) {
+    const s = getProfSettings();
+    if (state.reader.tool === 'highlighter') {
+      s.hlColor = hex;
+    } else if (state.reader.tool === 'text') {
+      s.textColor = hex;
+      if (state.reader.textEditor.active) refreshTextEditorPositionAndStyle();
+    } else {
+      if (state.reader.tool === 'eraser' || state.reader.tool === 'nav') {
+        state.reader.tool = 'pen';
+      }
+      s.penColor = hex;
+    }
+    saveAppState(false);
+    updateReaderToolUI();
+  }
+
+  function updateReaderToolUI() {
+    const s = getProfSettings();
+
+    toggleClass('btn-spen-only', 'active', !!s.sPenOnly);
+    setHidden('tool-nav', !!s.sPenOnly);
+
+    if (s.sPenOnly && state.reader.tool === 'nav') {
       state.reader.tool = 'pen';
     }
 
@@ -1814,19 +2551,214 @@
       b.classList.toggle('active', b.dataset.tool === state.reader.tool);
     });
 
-    const isHl = state.reader.tool === 'highlighter';
-    $('current-color-swatch').style.background = isHl ? prefs.hlColor : prefs.penColor;
-    $('pen-options-section').classList.toggle('hidden', isHl);
-    $('highlighter-options-section').classList.toggle('hidden', !isHl);
+    const tool = state.reader.tool;
+    const activeColor = getActiveToolColor();
 
-    $('btn-fit-mode').textContent = prefs.fitMode === 'height' ? '↕ Page entière' : '↔ Largeur';
-    $('chk-autosave').checked = !!prefs.autoSaveOnExit;
+    const swatchDot = $('current-color-swatch');
+    if (swatchDot) swatchDot.style.background = activeColor;
+    const customInput = $('custom-color-input');
+    if (customInput) customInput.value = activeColor;
+
+    document.querySelectorAll('.swatch-20').forEach((sw) => {
+      sw.classList.toggle('active', sw.dataset.color.toLowerCase() === activeColor.toLowerCase());
+    });
+
+    // Afficher la section de curseur correspondant à l'outil sélectionné
+    setHidden('palette-colors-block', tool === 'eraser');
+    setHidden('pen-slider-section', tool !== 'pen' && tool !== 'nav');
+    setHidden('highlighter-slider-section', tool !== 'highlighter');
+    setHidden('text-slider-section', tool !== 'text');
+    setHidden('eraser-slider-section', tool !== 'eraser');
+
+    // Mise à jour des curseurs & aperçus visuels en direct
+    const penVal = Math.round((s.penWidth || 0.0028) * 10000);
+    if ($('slider-pen-width')) $('slider-pen-width').value = penVal;
+    if ($('pen-width-val')) $('pen-width-val').textContent = (penVal / 10).toFixed(1);
+    const penPrev = $('pen-live-preview');
+    if (penPrev) {
+      penPrev.style.background = s.penColor;
+      penPrev.style.height = `${Math.max(2, Math.round(penVal / 5))}px`;
+      penPrev.style.opacity = '1';
+    }
+
+    const hlVal = Math.round((s.hlWidth || 0.020) * 1000);
+    const hlOp = Math.round((s.hlOpacity || 0.35) * 100);
+    if ($('slider-hl-width')) $('slider-hl-width').value = hlVal;
+    if ($('hl-width-val')) $('hl-width-val').textContent = String(hlVal);
+    if ($('slider-hl-opacity')) $('slider-hl-opacity').value = hlOp;
+    if ($('hl-opacity-val')) $('hl-opacity-val').textContent = `${hlOp}%`;
+    const hlPrev = $('hl-live-preview');
+    if (hlPrev) {
+      hlPrev.style.background = s.hlColor;
+      hlPrev.style.height = `${Math.max(4, Math.round(hlVal * 0.52))}px`;
+      hlPrev.style.opacity = String(hlOp / 100);
+    }
+
+    const txtVal = Math.round((s.textSize || 0.022) * 1000);
+    if ($('slider-text-size')) $('slider-text-size').value = txtVal;
+    if ($('text-size-val')) $('text-size-val').textContent = String(txtVal);
+    toggleClass('btn-text-bold', 'active', !!s.textBold);
+    toggleClass('btn-text-italic', 'active', !!s.textItalic);
+
+    const erVal = Math.round((s.eraserRadius || 0.016) * 1000);
+    if ($('slider-eraser-width')) $('slider-eraser-width').value = erVal;
+    if ($('eraser-width-val')) $('eraser-width-val').textContent = String(erVal);
+
+    const fitBtn = $('btn-fit-mode');
+    if (fitBtn) fitBtn.textContent = s.fitMode === 'height' ? '↕ Page' : '↔ Largeur';
   }
 
-  /* -------------------- PÉDALE BLUETOOTH TOURNE-PAGE -------------------- */
-  function renderPedalModalUI() {
+  /* -------------------- PROFILS (DONNA / GAËTAN) & PARAMÈTRES LIÉS AU PROFIL -------------------- */
+  function applyActiveProfileSettingsToUI() {
+    const prof = getActiveProfile();
+    const s = prof.settings;
+
+    // 1. Masquer/afficher tous les commentaires de tuto sur tout le corps de l'application
+    document.body.classList.toggle('hide-tutorials', !!s.hideTutorials);
+
+    // 2. Appliquer le tri par défaut du profil et l'état replié/déplié des filtres
+    state.sortBy = s.defaultSort || 'az';
+    syncSortButtonsUI();
+    setHidden('filters-collapsible', !!s.filtersCollapsed);
+    const colBtn = $('btn-toggle-filters');
+    if (colBtn) colBtn.textContent = s.filtersCollapsed ? '▾' : '▴';
+
+    // 3. Mettre à jour la barre rapide de profils en haut (Donna en rose, Gaëtan en bleu, etc.)
+    renderQuickProfilesTopbar();
+
+    // 4. Mettre à jour les contrôles dans la modale Paramètres si ouverte
+    syncProfileSettingsControls();
+
+    // 5. Rafraîchir la liste et l'aperçu
+    applyFiltersAndRenderList(false);
+    if (state.selectedScoreId) {
+      const sc = state.scores.find((x) => x.id === state.selectedScoreId);
+      if (sc) updatePreviewMetadataUI(sc);
+    }
+    if (state.reader.isOpen) {
+      updateReaderFavUI();
+      updateReaderToolUI();
+    }
+  }
+
+  function renderQuickProfilesTopbar() {
+    const bar = $('quick-profiles-bar');
+    if (!bar) return;
+    bar.innerHTML = '';
+
+    for (const p of state.appData.profiles) {
+      const isAct = p.id === state.appData.activeProfileId;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'quick-prof-pill' + (isAct ? ' active' : '');
+      btn.style.setProperty('--prof-color', p.color || '#ec4899');
+      const initial = (p.name || 'P').trim().charAt(0).toUpperCase();
+      btn.innerHTML = `
+        <span class="prof-dot" style="background:${escapeHtml(p.color)}">${escapeHtml(initial)}</span>
+        <span>${escapeHtml(p.name)}</span>
+      `;
+      btn.addEventListener('click', () => {
+        if (state.appData.activeProfileId === p.id) return;
+        state.appData.activeProfileId = p.id;
+        saveAppState(true);
+        applyActiveProfileSettingsToUI();
+      });
+      bar.appendChild(btn);
+    }
+  }
+
+  function syncProfileSettingsControls() {
+    const prof = getActiveProfile();
+    const s = prof.settings;
+
+    const badge = $('settings-active-profile-badge');
+    if (badge) {
+      badge.textContent = prof.name;
+      badge.style.background = prof.color || '#ec4899';
+    }
+
+    if ($('chk-hide-tutorials')) $('chk-hide-tutorials').checked = !!s.hideTutorials;
+    if ($('sel-default-sort')) $('sel-default-sort').value = s.defaultSort || 'az';
+    if ($('chk-show-memo')) $('chk-show-memo').checked = !!s.showMemoBar;
+    if ($('chk-resume-page')) $('chk-resume-page').checked = !!s.resumeLastPage;
+    if ($('sel-default-fit')) $('sel-default-fit').value = s.fitMode || 'height';
+    if ($('chk-auto-collapse')) $('chk-auto-collapse').checked = !!s.autoCollapseToolbar;
+    if ($('chk-wake-lock')) $('chk-wake-lock').checked = !!s.keepScreenAwake;
+    if ($('chk-spen-only')) $('chk-spen-only').checked = !!s.sPenOnly;
+    if ($('chk-tap-margins')) $('chk-tap-margins').checked = !!s.tapMargins;
+    if ($('chk-swipe-turn')) $('chk-swipe-turn').checked = !!s.swipeTurn;
+    if ($('chk-autosave-exit')) $('chk-autosave-exit').checked = !!s.autoSaveOnExit;
+  }
+
+  function renderProfilesListInSettings() {
+    const listEl = $('profiles-list');
+    if (!listEl) return;
+    listEl.innerHTML = '';
+
+    for (const p of state.appData.profiles) {
+      const isActive = p.id === state.appData.activeProfileId;
+      const favCount = Object.keys(p.favorites || {}).length;
+      const recCount = Object.keys(p.recentOpened || {}).length;
+
+      const row = document.createElement('div');
+      row.className = 'profile-row' + (isActive ? ' active' : '');
+      row.innerHTML = `
+        <div class="profile-row-info">
+          <span class="profile-avatar" style="background:${escapeHtml(p.color)}">${escapeHtml(p.name.charAt(0).toUpperCase())}</span>
+          <div>
+            <div style="font-weight:700;font-size:0.92rem">
+              ${escapeHtml(p.name)}
+              ${isActive ? '<span style="color:var(--gold);font-size:0.75rem;margin-left:4px">(Profil actif)</span>' : ''}
+            </div>
+            <div class="profile-row-meta">★ ${favCount} favori${favCount > 1 ? 's' : ''} · 🕒 ${recCount} consulté${recCount > 1 ? 's' : ''}</div>
+          </div>
+        </div>
+        <div class="profile-row-actions">
+          <button type="button" class="btn btn-ghost btn-sm btn-rename-prof">Renommer</button>
+          ${state.appData.profiles.length > 1 ? '<button type="button" class="btn btn-danger-ghost btn-sm btn-del-prof">✕</button>' : ''}
+        </div>
+      `;
+
+      row.querySelector('.profile-row-info').addEventListener('click', () => {
+        state.appData.activeProfileId = p.id;
+        saveAppState(true);
+        renderProfilesListInSettings();
+        applyActiveProfileSettingsToUI();
+      });
+
+      row.querySelector('.btn-rename-prof').addEventListener('click', () => {
+        const nextName = prompt('Nom du profil :', p.name);
+        if (nextName && nextName.trim()) {
+          p.name = nextName.trim().slice(0, 28);
+          saveAppState(true);
+          renderProfilesListInSettings();
+          applyActiveProfileSettingsToUI();
+        }
+      });
+
+      const delBtn = row.querySelector('.btn-del-prof');
+      if (delBtn) {
+        delBtn.addEventListener('click', () => {
+          if (!confirm(`Supprimer le profil "${p.name}" ?`)) return;
+          state.appData.profiles = state.appData.profiles.filter((x) => x.id !== p.id);
+          if (state.appData.activeProfileId === p.id) {
+            state.appData.activeProfileId = state.appData.profiles[0].id;
+          }
+          saveAppState(true);
+          renderProfilesListInSettings();
+          applyActiveProfileSettingsToUI();
+        });
+      }
+
+      listEl.appendChild(row);
+    }
+  }
+
+  /* -------------------- PÉDALE BLUETOOTH -------------------- */
+  function renderPedalSettingsUI() {
     const renderChips = (containerId, keys) => {
       const box = $(containerId);
+      if (!box) return;
       box.innerHTML = '';
       for (const k of keys) {
         const span = document.createElement('span');
@@ -1837,29 +2769,37 @@
     };
     renderChips('pedal-prev-keys', state.appData.pedal.prevKeys);
     renderChips('pedal-next-keys', state.appData.pedal.nextKeys);
-    $('chk-tap-margins').checked = !!state.appData.pedal.tapMargins;
   }
 
   function handleGlobalKeyDown(e) {
-    // Ignorer si l'utilisateur tape du texte dans un champ recherche / mémo / profil
     const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) {
+      if (e.key === 'Escape' && state.reader.textEditor.active) {
+        e.preventDefault();
+        commitActiveTextEditor();
+      }
+      return;
+    }
 
     const keyName = e.key === ' ' ? 'Space' : e.key;
     const codeName = e.code;
 
-    // Mode apprentissage dans la modale Pédale Bluetooth
-    if (!$('modal-pedal').classList.contains('hidden')) {
+    // Si l'onglet Pédale de la modale Paramètres est visible
+    const settingsOpen = !$('modal-settings')?.classList.contains('hidden');
+    const pedalPaneOpen = settingsOpen && !$('tab-pedal')?.classList.contains('hidden');
+
+    if (pedalPaneOpen) {
       e.preventDefault();
+      const testZone = $('pedal-test-zone');
       if (state.learningPedalSide === 'prev') {
         if (!state.appData.pedal.prevKeys.includes(keyName)) {
           state.appData.pedal.prevKeys.push(keyName);
         }
         state.learningPedalSide = null;
-        $('btn-learn-prev').textContent = '🎯 Apprendre une touche';
-        renderPedalModalUI();
+        if ($('btn-learn-prev')) $('btn-learn-prev').textContent = '🎯 Apprendre une touche';
+        renderPedalSettingsUI();
         saveAppState(true);
-        $('pedal-test-zone').textContent = `✓ Touche "${keyName}" enregistrée pour Page précédente !`;
+        if (testZone) testZone.textContent = `✓ Touche "${keyName}" associée à Page précédente`;
         return;
       }
       if (state.learningPedalSide === 'next') {
@@ -1867,27 +2807,23 @@
           state.appData.pedal.nextKeys.push(keyName);
         }
         state.learningPedalSide = null;
-        $('btn-learn-next').textContent = '🎯 Apprendre une touche';
-        renderPedalModalUI();
+        if ($('btn-learn-next')) $('btn-learn-next').textContent = '🎯 Apprendre une touche';
+        renderPedalSettingsUI();
         saveAppState(true);
-        $('pedal-test-zone').textContent = `✓ Touche "${keyName}" enregistrée pour Page suivante !`;
+        if (testZone) testZone.textContent = `✓ Touche "${keyName}" associée à Page suivante`;
         return;
       }
 
-      // Zone de test en direct
       const isPrev = state.appData.pedal.prevKeys.includes(e.key) || state.appData.pedal.prevKeys.includes(keyName) || state.appData.pedal.prevKeys.includes(codeName);
       const isNext = state.appData.pedal.nextKeys.includes(e.key) || state.appData.pedal.nextKeys.includes(keyName) || state.appData.pedal.nextKeys.includes(codeName);
-      if (isPrev) {
-        $('pedal-test-zone').textContent = `◀ Signal reçu (${keyName}) → Page précédente !`;
-      } else if (isNext) {
-        $('pedal-test-zone').textContent = `Page suivante ← Signal reçu (${keyName}) ▶`;
-      } else {
-        $('pedal-test-zone').textContent = `Touche reçue : "${keyName}" (utilisez "Apprendre une touche" pour l'associer)`;
+      if (testZone) {
+        if (isPrev) testZone.textContent = `◀ Signal reçu (${keyName}) → Page précédente`;
+        else if (isNext) testZone.textContent = `Page suivante ← Signal reçu (${keyName}) ▶`;
+        else testZone.textContent = `Touche reçue : "${keyName}"`;
       }
       return;
     }
 
-    // En mode Lecteur : interception de la pédale Bluetooth
     if (state.reader.isOpen) {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
@@ -1924,129 +2860,140 @@
     }
   }
 
-  /* -------------------- GESTION DES PROFILS UTILISATEURS -------------------- */
-  function updateProfileHeaderUI() {
-    const prof = getActiveProfile();
-    const av = $('active-profile-avatar');
-    av.textContent = (prof.name || 'P').trim().charAt(0).toUpperCase();
-    av.style.background = prof.color || '#d97706';
-    $('active-profile-name').textContent = prof.name;
-  }
-
-  function renderProfilesModal() {
-    const listEl = $('profiles-list');
-    listEl.innerHTML = '';
-
-    for (const p of state.appData.profiles) {
-      const isActive = p.id === state.appData.activeProfileId;
-      const favCount = Object.keys(p.favorites || {}).length;
-      const recCount = Object.keys(p.recentOpened || {}).length;
-
-      const row = document.createElement('div');
-      row.className = 'profile-row' + (isActive ? ' active' : '');
-      row.innerHTML = `
-        <div class="profile-row-info">
-          <span class="profile-avatar" style="background:${escapeHtml(p.color)}">${escapeHtml(p.name.charAt(0).toUpperCase())}</span>
-          <div>
-            <div style="font-weight:700;font-size:0.94rem">${escapeHtml(p.name)} ${isActive ? ' <span style="color:var(--gold);font-size:0.76rem">(Actif)</span>' : ''}</div>
-            <div class="profile-row-meta">★ ${favCount} favori${favCount > 1 ? 's' : ''} · 🕒 ${recCount} consulté${recCount > 1 ? 's' : ''}</div>
-          </div>
-        </div>
-        <div class="profile-row-actions">
-          <button class="btn btn-ghost btn-sm btn-rename-prof">Renommer</button>
-          ${state.appData.profiles.length > 1 ? '<button class="btn btn-danger-ghost btn-sm btn-del-prof">✕</button>' : ''}
-        </div>
-      `;
-
-      row.querySelector('.profile-row-info').addEventListener('click', () => {
-        state.appData.activeProfileId = p.id;
-        saveAppState(true);
-        updateProfileHeaderUI();
-        renderProfilesModal();
-        applyFiltersAndRenderList(false);
-        if (state.selectedScoreId) {
-          const sc = state.scores.find((s) => s.id === state.selectedScoreId);
-          if (sc) updatePreviewMetadataUI(sc);
-        }
-        showToast(`Profil actif : ${p.name}`);
-      });
-
-      row.querySelector('.btn-rename-prof').addEventListener('click', () => {
-        const nextName = prompt('Nouveau nom du profil :', p.name);
-        if (nextName && nextName.trim()) {
-          p.name = nextName.trim().slice(0, 28);
-          saveAppState(true);
-          updateProfileHeaderUI();
-          renderProfilesModal();
-          if (state.selectedScoreId) {
-            const sc = state.scores.find((s) => s.id === state.selectedScoreId);
-            if (sc) updatePreviewMetadataUI(sc);
-          }
-        }
-      });
-
-      const delBtn = row.querySelector('.btn-del-prof');
-      if (delBtn) {
-        delBtn.addEventListener('click', () => {
-          if (!confirm(`Supprimer le profil "${p.name}" et ses favoris ?`)) return;
-          state.appData.profiles = state.appData.profiles.filter((x) => x.id !== p.id);
-          if (state.appData.activeProfileId === p.id) {
-            state.appData.activeProfileId = state.appData.profiles[0].id;
-          }
-          saveAppState(true);
-          updateProfileHeaderUI();
-          renderProfilesModal();
-          applyFiltersAndRenderList(false);
-        });
-      }
-
-      listEl.appendChild(row);
-    }
-  }
-
   /* -------------------- LIAISON DES ÉVÉNEMENTS UI -------------------- */
   function bindUIEvents() {
-    // Boutons d'ouverture dossier
-    $('btn-open-folder').addEventListener('click', openDirectoryPicker);
-    $('btn-reconnect-folder').addEventListener('click', reconnectSavedDirectory);
-    const btnEmptyOpen = $('btn-empty-open-folder');
-    if (btnEmptyOpen) btnEmptyOpen.addEventListener('click', openDirectoryPicker);
-    const btnDemo = $('btn-load-demo');
-    if (btnDemo) btnDemo.addEventListener('click', loadDemoScores);
+    build20ColorsGrid();
 
-    $('fallback-dir-input').addEventListener('change', (e) => {
-      handleFallbackDirectoryFiles(e.target.files);
-    });
-
-    // Installation PWA Android
+    // Installation PWA
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
       state.deferredInstallPrompt = e;
-      $('btn-install-pwa').classList.remove('hidden');
+      setHidden('btn-install-pwa', false);
     });
-    $('btn-install-pwa').addEventListener('click', async () => {
+    $('btn-install-pwa')?.addEventListener('click', async () => {
       if (!state.deferredInstallPrompt) return;
       state.deferredInstallPrompt.prompt();
       await state.deferredInstallPrompt.userChoice;
       state.deferredInstallPrompt = null;
-      $('btn-install-pwa').classList.add('hidden');
+      setHidden('btn-install-pwa', true);
     });
 
-    // Recherche instantanée
+    // Ouverture modale Paramètres & Profils
+    $('btn-open-settings')?.addEventListener('click', () => {
+      renderProfilesListInSettings();
+      syncProfileSettingsControls();
+      renderPedalSettingsUI();
+      updateFolderStatusUI();
+      setHidden('modal-settings', false);
+    });
+
+    // Navigation entre onglets de la modale Paramètres
+    document.querySelectorAll('.settings-tab').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        state.learningPedalSide = null;
+        document.querySelectorAll('.settings-tab').forEach((t) => t.classList.remove('active'));
+        tab.classList.add('active');
+        const target = tab.dataset.stab;
+        ['tab-profiles', 'tab-pedal', 'tab-folder'].forEach((pid) => {
+          setHidden(pid, pid !== target);
+        });
+      });
+    });
+
+    // Événements de modification des paramètres du profil actif
+    const bindSetting = (id, handler) => {
+      const el = $(id);
+      if (el) el.addEventListener('change', () => { handler(el); saveAppState(true); });
+    };
+
+    bindSetting('chk-hide-tutorials', (el) => {
+      getProfSettings().hideTutorials = el.checked;
+      document.body.classList.toggle('hide-tutorials', el.checked);
+    });
+    bindSetting('sel-default-sort', (el) => {
+      getProfSettings().defaultSort = el.value;
+      state.sortBy = el.value;
+      syncSortButtonsUI();
+      applyFiltersAndRenderList(false);
+    });
+    bindSetting('chk-show-memo', (el) => {
+      getProfSettings().showMemoBar = el.checked;
+      setHidden('preview-memo-wrap', !el.checked);
+    });
+    bindSetting('chk-resume-page', (el) => {
+      getProfSettings().resumeLastPage = el.checked;
+    });
+    bindSetting('sel-default-fit', (el) => {
+      getProfSettings().fitMode = el.value;
+      if (state.reader.isOpen) {
+        updateReaderToolUI();
+        renderCurrentReaderPage();
+      }
+    });
+    bindSetting('chk-auto-collapse', (el) => {
+      getProfSettings().autoCollapseToolbar = el.checked;
+    });
+    bindSetting('chk-wake-lock', (el) => {
+      getProfSettings().keepScreenAwake = el.checked;
+      if (state.reader.isOpen) acquireWakeLock();
+    });
+    bindSetting('chk-spen-only', (el) => {
+      getProfSettings().sPenOnly = el.checked;
+      updateReaderToolUI();
+    });
+    bindSetting('chk-tap-margins', (el) => {
+      getProfSettings().tapMargins = el.checked;
+    });
+    bindSetting('chk-swipe-turn', (el) => {
+      getProfSettings().swipeTurn = el.checked;
+    });
+    bindSetting('chk-autosave-exit', (el) => {
+      getProfSettings().autoSaveOnExit = el.checked;
+    });
+
+    // Actions Dossier dans Paramètres
+    $('btn-rescan-folder')?.addEventListener('click', rescanCurrentFolder);
+    $('btn-change-folder')?.addEventListener('click', openDirectoryPicker);
+    $('fallback-dir-input')?.addEventListener('change', (e) => handleFallbackDirectoryFiles(e.target.files));
+    $('btn-load-demo-settings')?.addEventListener('click', loadDemoScores);
+    $('btn-update-app')?.addEventListener('click', manualAppUpdate);
+
+    // Recherche & repli des filtres
     const searchInput = $('search-input');
-    searchInput.addEventListener('input', () => {
+    searchInput?.addEventListener('input', () => {
       state.searchQuery = searchInput.value;
-      $('btn-clear-search').classList.toggle('hidden', !state.searchQuery);
+      setHidden('btn-clear-search', !state.searchQuery);
       applyFiltersAndRenderList(false);
     });
-    $('btn-clear-search').addEventListener('click', () => {
-      searchInput.value = '';
+    $('btn-clear-search')?.addEventListener('click', () => {
+      if (searchInput) searchInput.value = '';
       state.searchQuery = '';
-      $('btn-clear-search').classList.add('hidden');
+      setHidden('btn-clear-search', true);
       applyFiltersAndRenderList(false);
     });
 
-    // Onglets de filtrage
+    $('btn-toggle-filters')?.addEventListener('click', () => {
+      const s = getProfSettings();
+      s.filtersCollapsed = !s.filtersCollapsed;
+      setHidden('filters-collapsible', s.filtersCollapsed);
+      $('btn-toggle-filters').textContent = s.filtersCollapsed ? '▾' : '▴';
+      saveAppState(false);
+    });
+
+    $('btn-reset-filters')?.addEventListener('click', () => {
+      state.activeTab = 'all';
+      state.activeStatus = 'all';
+      state.activeSubfolder = 'ALL';
+      state.searchQuery = '';
+      if (searchInput) searchInput.value = '';
+      setHidden('btn-clear-search', true);
+      if ($('subfolder-select')) $('subfolder-select').value = 'ALL';
+      document.querySelectorAll('.filter-tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === 'all'));
+      document.querySelectorAll('.status-pill').forEach((p) => p.classList.toggle('active', p.dataset.status === 'all'));
+      applyFiltersAndRenderList(false);
+    });
+
+    // Onglets Catégories (Grille 2x2)
     document.querySelectorAll('.filter-tab').forEach((tab) => {
       tab.addEventListener('click', () => {
         document.querySelectorAll('.filter-tab').forEach((t) => t.classList.remove('active'));
@@ -2056,7 +3003,7 @@
       });
     });
 
-    // Pastilles Statut d'apprentissage
+    // Pastilles Statuts (Grille 2x2)
     document.querySelectorAll('.status-pill').forEach((pill) => {
       pill.addEventListener('click', () => {
         document.querySelectorAll('.status-pill').forEach((p) => p.classList.remove('active'));
@@ -2066,49 +3013,50 @@
       });
     });
 
-    // Sous-dossier & Tri
-    $('subfolder-select').addEventListener('change', (e) => {
+    // Segments d'ordre de tri (A -> Z, Z -> A, Récents, Date PDF)
+    document.querySelectorAll('.sort-seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.sortBy = btn.dataset.sort;
+        syncSortButtonsUI();
+        if ((state.activeTab === 'recent' || state.activeTab === 'modified') && (state.sortBy === 'az' || state.sortBy === 'za')) {
+          state.activeTab = 'all';
+          document.querySelectorAll('.filter-tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === 'all'));
+        }
+        applyFiltersAndRenderList(false);
+      });
+    });
+
+    $('subfolder-select')?.addEventListener('change', (e) => {
       state.activeSubfolder = e.target.value;
       applyFiltersAndRenderList(false);
     });
-    $('sort-select').addEventListener('change', (e) => {
-      state.sortBy = e.target.value;
-      // Si on était sur l'onglet Consultés ou Modifiés et qu'on force A->Z / Z->A, revenir sur Toutes ou Favoris si pertinent
-      if ((state.activeTab === 'recent' || state.activeTab === 'modified') && (state.sortBy === 'az' || state.sortBy === 'za')) {
-        state.activeTab = 'all';
-        document.querySelectorAll('.filter-tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === 'all'));
-      }
-      applyFiltersAndRenderList(false);
-    });
 
-    // Défilement infini rapide sur la liste de gauche (centaines/milliers de PDF)
-    $('score-list').addEventListener('scroll', (e) => {
+    $('score-list')?.addEventListener('scroll', (e) => {
       const el = e.target;
       if (el.scrollTop + el.clientHeight >= el.scrollHeight - 180) {
         renderNextScoreChunk();
       }
     });
 
-    // Actions du panneau d'aperçu de droite
-    $('btn-preview-fav').addEventListener('click', () => {
+    // Panneau d'aperçu à droite
+    $('btn-preview-fav')?.addEventListener('click', () => {
       if (state.selectedScoreId) toggleFavorite(state.selectedScoreId);
     });
-    $('btn-open-reader').addEventListener('click', () => {
+    $('btn-open-reader')?.addEventListener('click', () => {
       if (state.selectedScoreId) openReaderById(state.selectedScoreId);
     });
-    $('preview-stage').addEventListener('click', () => {
+    $('preview-stage')?.addEventListener('click', () => {
       if (state.selectedScoreId) openReaderById(state.selectedScoreId);
     });
-    $('preview-status-select').addEventListener('change', (e) => {
+    $('preview-status-select')?.addEventListener('change', (e) => {
       if (!state.selectedScoreId) return;
       const prof = getActiveProfile();
-      const val = e.target.value;
-      if (val === 'none') delete prof.status[state.selectedScoreId];
-      else prof.status[state.selectedScoreId] = val;
+      if (e.target.value === 'none') delete prof.status[state.selectedScoreId];
+      else prof.status[state.selectedScoreId] = e.target.value;
       saveAppState(true);
       applyFiltersAndRenderList(false);
     });
-    $('preview-memo-input').addEventListener('input', (e) => {
+    $('preview-memo-input')?.addEventListener('input', (e) => {
       if (!state.selectedScoreId) return;
       const prof = getActiveProfile();
       const val = e.target.value.trim();
@@ -2118,141 +3066,190 @@
     });
 
     // Lecteur Plein Écran
-    $('btn-reader-back').addEventListener('click', requestCloseReader);
-    $('btn-reader-fav').addEventListener('click', () => {
+    $('btn-reader-back')?.addEventListener('click', requestCloseReader);
+    $('btn-reader-fav')?.addEventListener('click', () => {
       if (state.reader.score) toggleFavorite(state.reader.score.id);
     });
-    $('btn-prev-page').addEventListener('click', () => goToPage(state.reader.pageNum - 1, 'left'));
-    $('btn-next-page').addEventListener('click', () => goToPage(state.reader.pageNum + 1, 'right'));
-    $('btn-pill-prev').addEventListener('click', () => goToPage(state.reader.pageNum - 1, 'left'));
-    $('btn-pill-next').addEventListener('click', () => goToPage(state.reader.pageNum + 1, 'right'));
+    $('btn-prev-page')?.addEventListener('click', () => goToPage(state.reader.pageNum - 1, 'left'));
+    $('btn-next-page')?.addEventListener('click', () => goToPage(state.reader.pageNum + 1, 'right'));
+    $('btn-pill-prev')?.addEventListener('click', () => goToPage(state.reader.pageNum - 1, 'left'));
+    $('btn-pill-next')?.addEventListener('click', () => goToPage(state.reader.pageNum + 1, 'right'));
 
-    $('btn-page-indicator').addEventListener('click', () => {
-      $('ink-palette-popover').classList.add('hidden');
-      $('page-jump-popover').classList.toggle('hidden');
+    $('btn-page-indicator')?.addEventListener('click', () => {
+      setHidden('ink-palette-popover', true);
+      toggleClass('page-jump-popover', 'hidden');
     });
-    $('page-slider').addEventListener('input', (e) => {
-      $('page-slider-val').textContent = e.target.value;
+    $('page-slider')?.addEventListener('input', (e) => {
+      if ($('page-slider-val')) $('page-slider-val').textContent = e.target.value;
     });
-    $('page-slider').addEventListener('change', (e) => {
+    $('page-slider')?.addEventListener('change', (e) => {
       goToPage(parseInt(e.target.value, 10));
     });
 
     // Zoom & Ajustement
-    $('btn-fit-mode').addEventListener('click', () => {
-      state.appData.prefs.fitMode = state.appData.prefs.fitMode === 'height' ? 'width' : 'height';
+    $('btn-fit-mode')?.addEventListener('click', () => {
+      const s = getProfSettings();
+      s.fitMode = s.fitMode === 'height' ? 'width' : 'height';
       state.reader.zoomFactor = 1.0;
       saveAppState(false);
       updateReaderToolUI();
       renderCurrentReaderPage();
     });
-    $('btn-zoom-in').addEventListener('click', () => {
+    $('btn-zoom-in')?.addEventListener('click', () => {
       state.reader.zoomFactor = Math.min(2.5, Number((state.reader.zoomFactor + 0.15).toFixed(2)));
       renderCurrentReaderPage();
     });
-    $('btn-zoom-out').addEventListener('click', () => {
+    $('btn-zoom-out')?.addEventListener('click', () => {
       state.reader.zoomFactor = Math.max(0.6, Number((state.reader.zoomFactor - 0.15).toFixed(2)));
       renderCurrentReaderPage();
     });
 
-    // Outils S Pen
-    $('btn-spen-only').addEventListener('click', () => {
-      state.appData.prefs.sPenOnly = !state.appData.prefs.sPenOnly;
+    // Bouton S Pen & Outils (Stylo, Surligneur, Texte clavier, Gomme)
+    $('btn-spen-only')?.addEventListener('click', () => {
+      const s = getProfSettings();
+      s.sPenOnly = !s.sPenOnly;
       saveAppState(false);
       updateReaderToolUI();
-      showToast(
-        state.appData.prefs.sPenOnly
-          ? 'Mode S Pen seul activé : le doigt tourne les pages sans dessiner'
-          : 'Dessin tactile activé : utilisez 👆 pour tourner les pages au doigt'
-      );
+      showToast(s.sPenOnly ? 'S Pen seul activé' : 'Dessin au doigt activé');
     });
 
     document.querySelectorAll('.tool-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const chosen = btn.dataset.tool;
-        if (state.reader.tool === chosen && (chosen === 'pen' || chosen === 'highlighter')) {
-          $('ink-palette-popover').classList.toggle('hidden');
-        } else {
+        if (state.reader.tool !== chosen) {
+          commitActiveTextEditor();
           state.reader.tool = chosen;
           updateReaderToolUI();
+        } else {
+          toggleClass('ink-palette-popover', 'hidden');
         }
       });
     });
 
-    $('btn-palette-toggle').addEventListener('click', () => {
-      $('page-jump-popover').classList.add('hidden');
-      $('ink-palette-popover').classList.toggle('hidden');
+    $('btn-palette-toggle')?.addEventListener('click', () => {
+      setHidden('page-jump-popover', true);
+      toggleClass('ink-palette-popover', 'hidden');
     });
 
-    // Couleurs et épaisseurs Crayon
-    $('pen-colors').querySelectorAll('.swatch').forEach((sw) => {
-      sw.addEventListener('click', () => {
-        $('pen-colors').querySelectorAll('.swatch').forEach((x) => x.classList.remove('active'));
-        sw.classList.add('active');
-        state.appData.prefs.penColor = sw.dataset.color;
-        state.reader.tool = 'pen';
-        saveAppState(false);
-        updateReaderToolUI();
-      });
-    });
-    $('pen-widths').querySelectorAll('.width-chip').forEach((ch) => {
-      ch.addEventListener('click', () => {
-        $('pen-widths').querySelectorAll('.width-chip').forEach((x) => x.classList.remove('active'));
-        ch.classList.add('active');
-        state.appData.prefs.penWidth = parseFloat(ch.dataset.width);
-        saveAppState(false);
-      });
+    // Couleur libre + Curseurs continus d'épaisseur / largeur / taille
+    $('custom-color-input')?.addEventListener('input', (e) => {
+      applyPickedColor(e.target.value);
     });
 
-    // Couleurs et épaisseurs Surligneur
-    $('highlighter-colors').querySelectorAll('.swatch').forEach((sw) => {
-      sw.addEventListener('click', () => {
-        $('highlighter-colors').querySelectorAll('.swatch').forEach((x) => x.classList.remove('active'));
-        sw.classList.add('active');
-        state.appData.prefs.hlColor = sw.dataset.color;
-        state.reader.tool = 'highlighter';
-        saveAppState(false);
-        updateReaderToolUI();
-      });
-    });
-    $('highlighter-widths').querySelectorAll('.width-chip').forEach((ch) => {
-      ch.addEventListener('click', () => {
-        $('highlighter-widths').querySelectorAll('.width-chip').forEach((x) => x.classList.remove('active'));
-        ch.classList.add('active');
-        state.appData.prefs.hlWidth = parseFloat(ch.dataset.width);
-        saveAppState(false);
-      });
-    });
-
-    $('chk-autosave').addEventListener('change', (e) => {
-      state.appData.prefs.autoSaveOnExit = e.target.checked;
+    $('slider-pen-width')?.addEventListener('input', (e) => {
+      const s = getProfSettings();
+      s.penWidth = parseFloat(e.target.value) / 10000;
+      updateReaderToolUI();
       saveAppState(false);
     });
 
-    $('btn-clear-page-ink').addEventListener('click', clearCurrentPageAnnotations);
-    $('btn-undo').addEventListener('click', undoStroke);
-    $('btn-redo').addEventListener('click', redoStroke);
-    $('btn-save-pdf').addEventListener('click', saveAnnotationsOverwrite);
+    $('slider-hl-width')?.addEventListener('input', (e) => {
+      const s = getProfSettings();
+      s.hlWidth = parseFloat(e.target.value) / 1000;
+      updateReaderToolUI();
+      saveAppState(false);
+    });
 
-    $('btn-collapse-toolbar').addEventListener('click', () => setToolbarCollapsed(true));
-    $('btn-expand-toolbar').addEventListener('click', () => setToolbarCollapsed(false));
+    $('slider-hl-opacity')?.addEventListener('input', (e) => {
+      const s = getProfSettings();
+      s.hlOpacity = parseFloat(e.target.value) / 100;
+      updateReaderToolUI();
+      saveAppState(false);
+    });
+
+    $('slider-text-size')?.addEventListener('input', (e) => {
+      const s = getProfSettings();
+      s.textSize = parseFloat(e.target.value) / 1000;
+      updateReaderToolUI();
+      if (state.reader.textEditor.active) refreshTextEditorPositionAndStyle();
+      saveAppState(false);
+    });
+
+    $('btn-text-bold')?.addEventListener('click', () => {
+      const s = getProfSettings();
+      s.textBold = !s.textBold;
+      updateReaderToolUI();
+      if (state.reader.textEditor.active) refreshTextEditorPositionAndStyle();
+      saveAppState(false);
+    });
+
+    $('btn-text-italic')?.addEventListener('click', () => {
+      const s = getProfSettings();
+      s.textItalic = !s.textItalic;
+      updateReaderToolUI();
+      if (state.reader.textEditor.active) refreshTextEditorPositionAndStyle();
+      saveAppState(false);
+    });
+
+    $('slider-eraser-width')?.addEventListener('input', (e) => {
+      const s = getProfSettings();
+      s.eraserRadius = parseFloat(e.target.value) / 1000;
+      updateReaderToolUI();
+      saveAppState(false);
+    });
+
+    // Contrôles de l'éditeur Texte flottant sur partition
+    $('sheet-text-input')?.addEventListener('input', autoResizeTextInput);
+    $('btn-text-commit')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      commitActiveTextEditor();
+    });
+    $('btn-text-delete')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      deleteActiveTextEditorItem();
+    });
+    $('btn-text-smaller')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const s = getProfSettings();
+      s.textSize = Math.max(0.010, Number((s.textSize - 0.003).toFixed(4)));
+      updateReaderToolUI();
+      refreshTextEditorPositionAndStyle();
+      saveAppState(false);
+      $('sheet-text-input')?.focus();
+    });
+    $('btn-text-bigger')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const s = getProfSettings();
+      s.textSize = Math.min(0.058, Number((s.textSize + 0.003).toFixed(4)));
+      updateReaderToolUI();
+      refreshTextEditorPositionAndStyle();
+      saveAppState(false);
+      $('sheet-text-input')?.focus();
+    });
+    document.querySelectorAll('.music-symbols-bar .sym-btn').forEach((b) => {
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const input = $('sheet-text-input');
+        if (!input) return;
+        const sym = b.dataset.sym || '';
+        const start = input.selectionStart ?? input.value.length;
+        const end = input.selectionEnd ?? input.value.length;
+        input.value = input.value.slice(0, start) + sym + input.value.slice(end);
+        input.focus();
+        input.setSelectionRange(start + sym.length, start + sym.length);
+        autoResizeTextInput();
+      });
+    });
+
+    $('btn-clear-page-ink')?.addEventListener('click', clearCurrentPageAnnotations);
+    $('btn-undo')?.addEventListener('click', undoStroke);
+    $('btn-redo')?.addEventListener('click', redoStroke);
+    $('btn-save-pdf')?.addEventListener('click', saveAnnotationsOverwrite);
+
+    $('btn-collapse-toolbar')?.addEventListener('click', () => setToolbarCollapsed(true));
+    $('btn-expand-toolbar')?.addEventListener('click', () => setToolbarCollapsed(false));
 
     // Modale modifications non enregistrées
-    $('btn-unsaved-cancel').addEventListener('click', () => $('modal-unsaved').classList.add('hidden'));
-    $('btn-unsaved-discard').addEventListener('click', finalizeCloseReader);
-    $('btn-unsaved-save').addEventListener('click', async () => {
+    $('btn-unsaved-cancel')?.addEventListener('click', () => setHidden('modal-unsaved', true));
+    $('btn-unsaved-discard')?.addEventListener('click', finalizeCloseReader);
+    $('btn-unsaved-save')?.addEventListener('click', async () => {
       const ok = await saveAnnotationsOverwrite();
       if (ok) finalizeCloseReader();
     });
 
-    // Modale Profils
-    $('btn-profile-switcher').addEventListener('click', () => {
-      renderProfilesModal();
-      $('modal-profiles').classList.remove('hidden');
-    });
-
-    let pickedAvatarColor = '#d97706';
-    $('new-profile-colors').querySelectorAll('.color-pick').forEach((cp) => {
+    // Création d'un nouveau profil dans Paramètres
+    let pickedAvatarColor = '#ec4899';
+    $('new-profile-colors')?.querySelectorAll('.color-pick').forEach((cp) => {
       cp.addEventListener('click', () => {
         $('new-profile-colors').querySelectorAll('.color-pick').forEach((x) => x.classList.remove('active'));
         cp.classList.add('active');
@@ -2260,10 +3257,10 @@
       });
     });
 
-    $('form-new-profile').addEventListener('submit', (e) => {
+    $('form-new-profile')?.addEventListener('submit', (e) => {
       e.preventDefault();
       const input = $('new-profile-name');
-      const name = input.value.trim();
+      const name = input ? input.value.trim() : '';
       if (!name) return;
       const newProf = {
         id: 'p_' + Date.now(),
@@ -2272,21 +3269,21 @@
         favorites: {},
         recentOpened: {},
         status: {},
-        memos: {}
+        memos: {},
+        settings: createDefaultProfileSettings()
       };
       state.appData.profiles.push(newProf);
       state.appData.activeProfileId = newProf.id;
-      input.value = '';
+      if (input) input.value = '';
       saveAppState(true);
-      updateProfileHeaderUI();
-      renderProfilesModal();
-      applyFiltersAndRenderList(false);
-      showToast(`Profil "${name}" créé et activé`);
+      renderProfilesListInSettings();
+      applyActiveProfileSettingsToUI();
+      showToast(`Profil "${name}" créé`);
     });
 
-    // Export / Import JSON manuel
-    $('btn-export-backup').addEventListener('click', () => {
-      const blob = new Blob([JSON.stringify({ version: 1, exportedAt: Date.now(), appData: state.appData }, null, 2)], {
+    // Export / Import JSON
+    $('btn-export-backup')?.addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify({ version: 2, exportedAt: Date.now(), appData: state.appData }, null, 2)], {
         type: 'application/json'
       });
       const url = URL.createObjectURL(blob);
@@ -2296,51 +3293,40 @@
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 2500);
     });
-    $('btn-import-backup').addEventListener('click', () => $('input-import-backup').click());
-    $('input-import-backup').addEventListener('change', async (e) => {
+    $('btn-import-backup')?.addEventListener('click', () => $('input-import-backup')?.click());
+    $('input-import-backup')?.addEventListener('change', async (e) => {
       const f = e.target.files && e.target.files[0];
       if (!f) return;
       try {
         const parsed = JSON.parse(await f.text());
         if (parsed && parsed.appData && Array.isArray(parsed.appData.profiles)) {
-          state.appData = Object.assign({}, state.appData, parsed.appData);
+          state.appData = migrateAndNormalizeAppData(parsed.appData);
           await saveAppState(true);
-          updateProfileHeaderUI();
-          renderProfilesModal();
-          applyFiltersAndRenderList(false);
-          showToast('Profils et favoris importés ✓');
+          renderProfilesListInSettings();
+          applyActiveProfileSettingsToUI();
+          showToast('Profils et réglages importés ✓');
         }
       } catch (_) {
-        showToast('Fichier de sauvegarde JSON invalide');
+        showToast('Fichier JSON invalide');
       }
     });
 
-    // Modale Pédale Bluetooth
-    $('btn-pedal-config').addEventListener('click', () => {
-      state.learningPedalSide = null;
-      renderPedalModalUI();
-      $('pedal-test-zone').textContent = 'Appuyez sur votre pédale gauche ou droite maintenant pour la tester…';
-      $('modal-pedal').classList.remove('hidden');
-    });
-    $('btn-learn-prev').addEventListener('click', () => {
+    // Pédale Bluetooth dans Paramètres
+    $('btn-learn-prev')?.addEventListener('click', () => {
       state.learningPedalSide = 'prev';
       $('btn-learn-prev').textContent = '⏳ Appuyez sur la pédale…';
-      $('pedal-test-zone').textContent = 'En attente : appuyez sur la pédale GAUCHE…';
+      if ($('pedal-test-zone')) $('pedal-test-zone').textContent = 'Appuyez sur la pédale GAUCHE…';
     });
-    $('btn-learn-next').addEventListener('click', () => {
+    $('btn-learn-next')?.addEventListener('click', () => {
       state.learningPedalSide = 'next';
       $('btn-learn-next').textContent = '⏳ Appuyez sur la pédale…';
-      $('pedal-test-zone').textContent = 'En attente : appuyez sur la pédale DROITE…';
+      if ($('pedal-test-zone')) $('pedal-test-zone').textContent = 'Appuyez sur la pédale DROITE…';
     });
-    $('chk-tap-margins').addEventListener('change', (e) => {
-      state.appData.pedal.tapMargins = e.target.checked;
-      saveAppState(true);
-    });
-    $('btn-reset-pedal').addEventListener('click', () => {
+    $('btn-reset-pedal')?.addEventListener('click', () => {
       state.appData.pedal.prevKeys = [...DEFAULT_PEDAL_PREV];
       state.appData.pedal.nextKeys = [...DEFAULT_PEDAL_NEXT];
       saveAppState(true);
-      renderPedalModalUI();
+      renderPedalSettingsUI();
       showToast('Touches de pédale réinitialisées');
     });
 
@@ -2348,22 +3334,20 @@
     document.querySelectorAll('.btn-close-modal').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.learningPedalSide = null;
-        $(btn.dataset.close).classList.add('hidden');
+        setHidden(btn.dataset.close, true);
       });
     });
     document.querySelectorAll('.modal-backdrop').forEach((bd) => {
       bd.addEventListener('click', (e) => {
         if (e.target === bd && bd.id !== 'modal-unsaved') {
           state.learningPedalSide = null;
-          bd.classList.add('hidden');
+          setHidden(bd, true);
         }
       });
     });
 
-    // Écoute clavier globale (Pédale Bluetooth)
     window.addEventListener('keydown', handleGlobalKeyDown);
 
-    // Rotation d'écran tablette (Portrait <-> Paysage sur Samsung S7 FE)
     let resizeTimer = null;
     window.addEventListener('resize', () => {
       if (!state.reader.isOpen) return;
@@ -2371,7 +3355,6 @@
       resizeTimer = setTimeout(() => renderCurrentReaderPage(), 140);
     });
 
-    // Ré-acquisition du Wake Lock au retour sur l'application
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && state.reader.isOpen) {
         acquireWakeLock();
@@ -2381,45 +3364,76 @@
     setupInkCanvasEvents();
   }
 
-  /* -------------------- DÉMARRAGE DE L'APPLICATION -------------------- */
+  /* -------------------- DÉMARRAGE INSTANTANÉ SANS REDÉCLARATION DE DOSSIER -------------------- */
   async function boot() {
     bindUIEvents();
     await initOfflineCapabilities();
 
     try {
       state.db = await openDatabase();
+
+      // 1. Charger les profils (Donna & Gaëtan par défaut + migration auto depuis v1)
       const storedState = await dbGet('kv', 'appState');
-      if (storedState && Array.isArray(storedState.profiles) && storedState.profiles.length > 0) {
-        state.appData = Object.assign({}, state.appData, storedState);
-        state.appData.prefs = Object.assign({
-          sPenOnly: true,
-          fitMode: 'height',
-          autoSaveOnExit: false,
-          penColor: '#111827',
-          penWidth: 0.0030,
-          hlColor: '#facc15',
-          hlWidth: 0.018
-        }, storedState.prefs || {});
-        state.appData.pedal = Object.assign({
-          prevKeys: [...DEFAULT_PEDAL_PREV],
-          nextKeys: [...DEFAULT_PEDAL_NEXT],
-          tapMargins: true
-        }, storedState.pedal || {});
+      if (storedState) {
+        state.appData = migrateAndNormalizeAppData(storedState);
+        await dbPut('kv', 'appState', state.appData);
       }
 
+      // 2. Afficher IMMÉDIATEMENT toutes les partitions depuis le catalogue mémorisé (0 clic, 0 attente !)
+      const cachedCatalog = await dbGet('kv', 'cachedCatalog');
+      if (cachedCatalog && Array.isArray(cachedCatalog.scores) && cachedCatalog.scores.length > 0) {
+        state.folderName = cachedCatalog.folderName || 'Partitions';
+        state.dirMode = 'cached_fsa';
+        state.scores = cachedCatalog.scores.map((s) => ({
+          id: s.id,
+          name: s.name,
+          fileName: s.fileName,
+          folder: s.folder || 'Racine',
+          handle: null,
+          fileObj: null,
+          memoryBytes: null,
+          lastModified: s.lastModified || 0,
+          size: s.size || 0,
+          pageCount: s.pageCount || null
+        }));
+      }
+
+      applyActiveProfileSettingsToUI();
+      populateSubfolderSelect();
+      updateFolderStatusUI();
+      applyFiltersAndRenderList(state.scores.length > 0);
+
+      // 3. Connexion directe et silencieuse au dossier local en arrière-plan
       const savedDir = await dbGet('kv', 'dirHandle');
       if (savedDir) {
         state.savedDirHandle = savedDir;
-        const btnRec = $('btn-reconnect-folder');
-        btnRec.textContent = `🔄 Réactiver "${savedDir.name}"`;
-        btnRec.classList.remove('hidden');
+        if (!state.folderName) state.folderName = savedDir.name || 'Partitions';
+        updateFolderStatusUI();
+
+        try {
+          const perm = await savedDir.queryPermission({ mode: 'readwrite' });
+          if (perm === 'granted') {
+            state.dirHandle = savedDir;
+            state.dirMode = 'fsa';
+            updateFolderStatusUI();
+            // Synchronisation silencieuse en arrière-plan sans bloquer la lecture
+            scanFsaDirectory(savedDir, { silent: state.scores.length > 0 }).catch(() => {});
+          } else {
+            // Vérifier si la lecture seule est déjà accordée sans prompt
+            const readPerm = await savedDir.queryPermission({ mode: 'read' });
+            if (readPerm === 'granted' && state.scores.length === 0) {
+              scanFsaDirectory(savedDir, { silent: false }).catch(() => {});
+            } else if (state.scores.length === 0) {
+              // Uniquement si aucun cache n'existait encore (ex: tout premier passage v1 -> v2)
+              applyFiltersAndRenderList(false);
+            }
+          }
+        } catch (_) {}
       }
     } catch (err) {
-      console.warn('IndexedDB non disponible:', err);
+      console.warn('Initialisation IndexedDB:', err);
+      applyActiveProfileSettingsToUI();
     }
-
-    updateProfileHeaderUI();
-    applyFiltersAndRenderList(false);
   }
 
   document.addEventListener('DOMContentLoaded', boot);

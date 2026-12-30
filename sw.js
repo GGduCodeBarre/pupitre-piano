@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pupitre-piano-cache-v1.1';
+const CACHE_NAME = 'pupitre-piano-cache-v2.0.0';
 
 const LOCAL_ASSETS = [
   './',
@@ -19,7 +19,12 @@ const CDN_ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE_NAME);
-    await cache.addAll(LOCAL_ASSETS);
+    await Promise.all(LOCAL_ASSETS.map(async (url) => {
+      const res = await fetch(new Request(url, { cache: 'reload' }));
+      if (res && res.ok) {
+        await cache.put(url, res);
+      }
+    }));
     await Promise.all(CDN_ASSETS.map(async (url) => {
       try {
         const res = await fetch(new Request(url, { mode: 'cors' }));
@@ -40,6 +45,12 @@ self.addEventListener('activate', (event) => {
     await Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)));
     await self.clients.claim();
   })());
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('fetch', (event) => {
