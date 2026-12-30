@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d1117" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Pupitre Piano — Bibliothèque &amp; S Pen</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- ================= VUE BIBLIOTHÈQUE (LISTE À GAUCHE + APERÇU À DROITE) ================= -->
+  <div id="library-view" class="app-screen active">
+    <header class="topbar">
+      <div class="brand">
+        <img src="./icon-192.png" alt="Icône" class="brand-icon" />
+        <div>
+          <h1 class="brand-title">Pupitre Piano</h1>
+          <div class="brand-sub">
+            <span id="offline-badge" class="status-dot pending">Initialisation hors-ligne…</span>
+            <span id="folder-name-badge" class="folder-badge hidden">Aucun dossier</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-install-pwa" class="btn btn-accent-outline hidden" title="Installer l'application sur la tablette">
+          📲 Installer l'appli
+        </button>
+
+        <button id="btn-reconnect-folder" class="btn btn-warning hidden" title="Réactiver l'accès au dernier dossier utilisé">
+          🔄 Réactiver le dossier
+        </button>
+
+        <button id="btn-open-folder" class="btn btn-primary" title="Sélectionner le dossier local contenant vos partitions PDF">
+          📁 Dossier local
+        </button>
+        <input id="fallback-dir-input" type="file" webkitdirectory multiple accept=".pdf,application/pdf" class="hidden" />
+
+        <button id="btn-pedal-config" class="btn btn-ghost" title="Configurer et tester la pédale Bluetooth tourne-page">
+          🦶 Pédale
+        </button>
+
+        <button id="btn-profile-switcher" class="profile-chip" title="Changer ou gérer les profils utilisateurs">
+          <span id="active-profile-avatar" class="profile-avatar">P</span>
+          <span id="active-profile-name" class="profile-name">Pianiste 1</span>
+          <span class="caret">▾</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Barre de progression lors du scan de centaines de PDF -->
+    <div id="scan-progress-bar" class="scan-progress hidden">
+      <div class="scan-progress-track">
+        <div id="scan-progress-fill" class="scan-progress-fill" style="width: 0%"></div>
+      </div>
+      <span id="scan-progress-text" class="scan-progress-text">Analyse du dossier…</span>
+    </div>
+
+    <main class="split-workspace">
+      <!-- COLONNE GAUCHE : RECHERCHE, FILTRES, TRI & LISTE DES PARTITIONS -->
+      <section class="left-panel">
+        <div class="search-box">
+          <span class="search-icon">🔍</span>
+          <input
+            id="search-input"
+            type="search"
+            placeholder="Rechercher un titre, compositeur, sous-dossier…"
+            autocomplete="off"
+          />
+          <button id="btn-clear-search" class="icon-clear hidden" title="Effacer la recherche">✕</button>
+        </div>
+
+        <!-- Onglets principaux de filtrage -->
+        <div class="filter-tabs" role="tablist">
+          <button class="filter-tab active" data-tab="all">
+            Toutes <span id="count-all" class="tab-count">0</span>
+          </button>
+          <button class="filter-tab" data-tab="favorites">
+            ★ Favoris <span id="count-fav" class="tab-count">0</span>
+          </button>
+          <button class="filter-tab" data-tab="recent">
+            🕒 Consultés
+          </button>
+          <button class="filter-tab" data-tab="modified">
+            ✏️ Modifiés
+          </button>
+        </div>
+
+        <!-- Filtre par statut d'apprentissage (propre au profil actif) -->
+        <div class="status-filter-bar">
+          <button class="status-pill active" data-status="all">Tous statuts</button>
+          <button class="status-pill" data-status="todo">📖 À déchiffrer</button>
+          <button class="status-pill" data-status="learning">🎯 En cours</button>
+          <button class="status-pill" data-status="mastered">🏆 Maîtrisé</button>
+        </div>
+
+        <!-- Sous-dossier & Tri -->
+        <div class="sort-row">
+          <select id="subfolder-select" class="control-select" title="Filtrer par sous-dossier">
+            <option value="ALL">Tous les dossiers</option>
+          </select>
+
+          <select id="sort-select" class="control-select" title="Ordre de tri">
+            <option value="az">Tri : A → Z</option>
+            <option value="za">Tri : Z → A</option>
+            <option value="modified">Récemment modifiés</option>
+            <option value="recent">Récemment consultés</option>
+          </select>
+        </div>
+
+        <div id="results-summary" class="results-summary">0 partition affichée</div>
+
+        <!-- Liste défilante des partitions -->
+        <div id="score-list" class="score-list">
+          <div class="empty-list-state">
+            <div class="empty-icon">🎼</div>
+            <h3>Bienvenue sur votre Pupitre</h3>
+            <p>Ouvrez votre dossier local de partitions PDF sur la Samsung S7 FE, ou lancez les partitions de démonstration pour tester le stylet S Pen et votre pédale Bluetooth.</p>
+            <div class="empty-actions">
+              <button id="btn-empty-open-folder" class="btn btn-primary">📁 Choisir mon dossier de partitions</button>
+              <button id="btn-load-demo" class="btn btn-ghost">🎹 Charger 3 partitions de démo</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- COLONNE DROITE : APERÇU DE LA 1re PAGE & FICHE PROFIL -->
+      <section class="right-panel">
+        <div id="preview-empty" class="preview-empty">
+          <div class="preview-empty-card">
+            <span class="preview-empty-glyph">🎹</span>
+            <h2>Aperçu de la première page</h2>
+            <p>Touchez une partition dans la liste à gauche pour prévisualiser sa 1<sup>re</sup> page, consulter son nombre de pages, la classer dans vos favoris ou l'ouvrir au pupitre.</p>
+          </div>
+        </div>
+
+        <div id="preview-content" class="preview-content hidden">
+          <div class="preview-header">
+            <div class="preview-title-group">
+              <div class="preview-badges">
+                <span id="preview-folder-tag" class="meta-tag">Racine</span>
+                <span id="preview-page-count" class="meta-tag meta-pages">📄 — pages</span>
+                <span id="preview-file-date" class="meta-tag">Modifié : —</span>
+                <span id="preview-annotated-tag" class="meta-tag meta-annotated hidden">✏️ Annotée</span>
+              </div>
+              <h2 id="preview-title" class="preview-title">Titre de la partition</h2>
+            </div>
+
+            <div class="preview-cta-group">
+              <button id="btn-preview-fav" class="btn btn-fav" title="Ajouter ou retirer des favoris de ce profil">
+                ☆ Favori
+              </button>
+              <button id="btn-open-reader" class="btn btn-gold btn-lg">
+                🎼 Ouvrir &amp; Annoter
+              </button>
+            </div>
+          </div>
+
+          <!-- Barre profil de la partition sélectionnée -->
+          <div class="preview-profile-bar">
+            <div class="profile-status-group">
+              <span class="field-label">Statut (<span id="preview-profile-label">Pianiste 1</span>) :</span>
+              <select id="preview-status-select" class="control-select compact">
+                <option value="none">— Aucun statut —</option>
+                <option value="todo">📖 À déchiffrer</option>
+                <option value="learning">🎯 En cours de travail</option>
+                <option value="mastered">🏆 Répertoire maîtrisé</option>
+              </select>
+            </div>
+
+            <div class="profile-memo-group">
+              <input
+                id="preview-memo-input"
+                type="text"
+                class="memo-input"
+                placeholder="📝 Mémo personnel (tempo ♩= 88, doigtés, mesure à travailler…)"
+              />
+            </div>
+          </div>
+
+          <!-- Zone d'aperçu visuel de la page 1 -->
+          <div id="preview-stage" class="preview-stage" title="Touchez l'aperçu pour ouvrir la partition en plein écran">
+            <div id="preview-loading" class="preview-loading hidden">Chargement de la 1<sup>re</sup> page…</div>
+            <div class="preview-paper-wrap">
+              <canvas id="preview-canvas"></canvas>
+              <div class="preview-tap-hint">Touchez la page pour l'ouvrir en plein écran</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ================= VUE LECTEUR PLEIN ÉCRAN & ANNOTATIONS S PEN ================= -->
+  <div id="reader-view" class="app-screen">
+    <!-- Barre d'outils supérieure du lecteur (masquable pour mode pupitre plein écran) -->
+    <header id="reader-toolbar" class="reader-toolbar">
+      <div class="reader-left">
+        <button id="btn-reader-back" class="btn btn-ghost" title="Retourner à la bibliothèque">
+          ← Liste
+        </button>
+        <button id="btn-reader-fav" class="btn-icon" title="Basculer en favori">☆</button>
+        <div class="reader-doc-info">
+          <span id="reader-title" class="reader-doc-title">Partition</span>
+          <span id="wakelock-indicator" class="wakelock-tag" title="L'écran reste allumé pendant que la partition est ouverte">☀️ Écran actif</span>
+        </div>
+      </div>
+
+      <!-- Compteur de pages & navigation -->
+      <div class="reader-center">
+        <button id="btn-prev-page" class="btn-icon" title="Page précédente (Pédale gauche / Flèche gauche)">◀</button>
+        <button id="btn-page-indicator" class="page-counter-btn" title="Touchez pour aller directement à une page">
+          Page <span id="reader-page-num">1</span> / <span id="reader-page-total">1</span>
+        </button>
+        <button id="btn-next-page" class="btn-icon" title="Page suivante (Pédale droite / Flèche droite)">▶</button>
+
+        <div class="zoom-controls">
+          <button id="btn-fit-mode" class="btn btn-ghost btn-sm" title="Basculer Ajuster hauteur / Ajuster largeur">
+            ↕ Page entière
+          </button>
+          <button id="btn-zoom-out" class="btn-icon btn-sm" title="Dézoomer">−</button>
+          <span id="zoom-label" class="zoom-label">100%</span>
+          <button id="btn-zoom-in" class="btn-icon btn-sm" title="Zoomer">+</button>
+        </div>
+      </div>
+
+      <!-- Outils S Pen & Enregistrement avec écrasement -->
+      <div class="reader-right">
+        <button id="btn-spen-only" class="btn btn-spen active" title="Activé : seul le stylet S Pen écrit (le doigt tourne les pages sans faire de traces). Désactivé : le doigt ou la souris écrit aussi.">
+          ✒️ S Pen seul
+        </button>
+
+        <div class="tool-group">
+          <button id="tool-nav" class="tool-btn hidden" data-tool="nav" title="Mode navigation au doigt/souris">👆</button>
+          <button id="tool-pen" class="tool-btn active" data-tool="pen" title="Crayon (doigtés, nuances, annotations)">✏️</button>
+          <button id="tool-highlighter" class="tool-btn" data-tool="highlighter" title="Surligneur transparent">🖍️</button>
+          <button id="tool-eraser" class="tool-btn" data-tool="eraser" title="Gomme trait par trait">🧽</button>
+        </div>
+
+        <button id="btn-palette-toggle" class="color-indicator-btn" title="Choisir la couleur et l'épaisseur du trait">
+          <span id="current-color-swatch" class="color-dot" style="background:#111827"></span>
+          <span class="caret">▾</span>
+        </button>
+
+        <button id="btn-undo" class="btn-icon" title="Annuler le dernier trait" disabled>↶</button>
+        <button id="btn-redo" class="btn-icon" title="Rétablir le trait" disabled>↷</button>
+
+        <button id="btn-save-pdf" class="btn btn-save" title="Enregistrer en écrasant le fichier PDF original">
+          💾 Enregistrer <span id="unsaved-dot" class="unsaved-dot hidden">●</span>
+        </button>
+
+        <button id="btn-collapse-toolbar" class="btn-icon" title="Masquer la barre pour afficher la partition sur toute la hauteur">
+          ⛶
+        </button>
+      </div>
+    </header>
+
+    <!-- Palette flottante Couleurs & Épaisseurs (Crayon / Surligneur / Effacer page) -->
+    <div id="ink-palette-popover" class="palette-popover hidden">
+      <div id="pen-options-section" class="palette-section">
+        <div class="palette-title">Couleur du crayon</div>
+        <div id="pen-colors" class="swatch-row">
+          <button class="swatch active" data-color="#111827" style="background:#111827" title="Noir encre"></button>
+          <button class="swatch" data-color="#1d4ed8" style="background:#1d4ed8" title="Bleu royal"></button>
+          <button class="swatch" data-color="#dc2626" style="background:#dc2626" title="Rouge vif"></button>
+          <button class="swatch" data-color="#15803d" style="background:#15803d" title="Vert forêt"></button>
+          <button class="swatch" data-color="#7e22ce" style="background:#7e22ce" title="Violet"></button>
+          <button class="swatch" data-color="#ea580c" style="background:#ea580c" title="Orange"></button>
+        </div>
+        <div class="palette-title">Finesse de pointe</div>
+        <div id="pen-widths" class="width-row">
+          <button class="width-chip" data-width="0.0018">Fin (doigtés)</button>
+          <button class="width-chip active" data-width="0.0030">Moyen</button>
+          <button class="width-chip" data-width="0.0052">Épais</button>
+        </div>
+      </div>
+
+      <div id="highlighter-options-section" class="palette-section hidden">
+        <div class="palette-title">Couleur du surligneur</div>
+        <div id="highlighter-colors" class="swatch-row">
+          <button class="swatch active" data-color="#facc15" style="background:#facc15" title="Jaune fluo"></button>
+          <button class="swatch" data-color="#f472b6" style="background:#f472b6" title="Rose"></button>
+          <button class="swatch" data-color="#4ade80" style="background:#4ade80" title="Vert menthe"></button>
+          <button class="swatch" data-color="#38bdf8" style="background:#38bdf8" title="Bleu ciel"></button>
+        </div>
+        <div class="palette-title">Largeur du surligneur</div>
+        <div id="highlighter-widths" class="width-row">
+          <button class="width-chip active" data-width="0.018">Standard</button>
+          <button class="width-chip" data-width="0.030">Large (portée)</button>
+        </div>
+      </div>
+
+      <div class="palette-footer">
+        <label class="autosave-toggle">
+          <input type="checkbox" id="chk-autosave" />
+          <span>Enregistrer auto. en quittant</span>
+        </label>
+        <button id="btn-clear-page-ink" class="btn btn-danger-ghost btn-sm">
+          🗑️ Effacer annotations de cette page
+        </button>
+      </div>
+    </div>
+
+    <!-- Barre rapide d'accès direct à une page -->
+    <div id="page-jump-popover" class="page-jump-popover hidden">
+      <label for="page-slider">Aller à la page :</label>
+      <input id="page-slider" type="range" min="1" max="1" value="1" />
+      <span id="page-slider-val">1</span>
+    </div>
+
+    <!-- Pilule flottante minimale quand la barre est masquée (Mode Pupitre) -->
+    <div id="floating-pupitre-pill" class="floating-pill hidden">
+      <button id="btn-pill-prev" class="pill-nav">◀</button>
+      <span id="pill-page-text" class="pill-page">1 / 1</span>
+      <button id="btn-pill-next" class="pill-nav">▶</button>
+      <span id="pill-unsaved" class="unsaved-dot hidden">●</span>
+      <button id="btn-expand-toolbar" class="pill-expand" title="Réafficher la barre d'outils">⚙️ Barre</button>
+    </div>
+
+    <!-- Scène d'affichage de la partition + calques d'encre S Pen -->
+    <div id="reader-stage" class="reader-stage">
+      <div id="pedal-flash-left" class="pedal-flash left"></div>
+      <div id="pedal-flash-right" class="pedal-flash right"></div>
+
+      <div id="sheet-container" class="sheet-container">
+        <canvas id="pdf-canvas"></canvas>
+        <canvas id="ink-canvas"></canvas>
+        <canvas id="active-stroke-canvas"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODALE : PROFILS UTILISATEURS ================= -->
+  <div id="modal-profiles" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>👤 Profils Utilisateurs</h3>
+        <button class="btn-close-modal" data-close="modal-profiles">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">Chaque pianiste dispose de ses propres favoris, derniers morceaux consultés, statuts d'apprentissage et mémos.</p>
+
+        <div id="profiles-list" class="profiles-list"></div>
+
+        <form id="form-new-profile" class="new-profile-form">
+          <input
+            id="new-profile-name"
+            type="text"
+            placeholder="Nom du nouveau profil (ex: Marie, Élève, Concert…)"
+            maxlength="28"
+            required
+          />
+          <div id="new-profile-colors" class="avatar-color-picker">
+            <button type="button" class="color-pick active" data-color="#d97706" style="background:#d97706"></button>
+            <button type="button" class="color-pick" data-color="#2563eb" style="background:#2563eb"></button>
+            <button type="button" class="color-pick" data-color="#059669" style="background:#059669"></button>
+            <button type="button" class="color-pick" data-color="#db2777" style="background:#db2777"></button>
+            <button type="button" class="color-pick" data-color="#7c3aed" style="background:#7c3aed"></button>
+            <button type="button" class="color-pick" data-color="#dc2626" style="background:#dc2626"></button>
+          </div>
+          <button type="submit" class="btn btn-primary">+ Créer le profil</button>
+        </form>
+
+        <div class="backup-row">
+          <button id="btn-export-backup" class="btn btn-ghost btn-sm">⬇️ Exporter sauvegarde JSON</button>
+          <button id="btn-import-backup" class="btn btn-ghost btn-sm">⬆️ Importer sauvegarde JSON</button>
+          <input id="input-import-backup" type="file" accept=".json,application/json" class="hidden" />
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODALE : PÉDALE BLUETOOTH ================= -->
+  <div id="modal-pedal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>🦶 Pédale Bluetooth Tourne-Page</h3>
+        <button class="btn-close-modal" data-close="modal-pedal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          Votre pédale Bluetooth est reconnue nativement hors-ligne comme un clavier sans fil. Les touches standards sont déjà actives par défaut.
+        </p>
+
+        <div class="pedal-grid">
+          <div class="pedal-box">
+            <div class="pedal-box-title">◀ Page précédente (Pédale gauche)</div>
+            <div id="pedal-prev-keys" class="pedal-keys-list"></div>
+            <button id="btn-learn-prev" class="btn btn-ghost btn-sm">🎯 Apprendre une touche</button>
+          </div>
+
+          <div class="pedal-box">
+            <div class="pedal-box-title">Page suivante ▶ (Pédale droite)</div>
+            <div id="pedal-next-keys" class="pedal-keys-list"></div>
+            <button id="btn-learn-next" class="btn btn-ghost btn-sm">🎯 Apprendre une touche</button>
+          </div>
+        </div>
+
+        <div id="pedal-test-zone" class="pedal-test-zone">
+          Appuyez sur votre pédale gauche ou droite maintenant pour la tester…
+        </div>
+
+        <div class="pedal-options">
+          <label class="checkbox-row">
+            <input type="checkbox" id="chk-tap-margins" checked />
+            <span>Permettre aussi de tourner les pages en touchant les bords gauche/droit au doigt</span>
+          </label>
+          <button id="btn-reset-pedal" class="btn btn-ghost btn-sm">Réinitialiser touches par défaut</button>
+        </div>
+
+        <div class="android-tip">
+          <strong>Astuce Samsung Galaxy Tab S7 FE :</strong> Lorsqu'une pédale Bluetooth est connectée, activez <em>« Afficher le clavier à l'écran »</em> dans <em>Paramètres → Gestion globale → Clavier physique</em> pour que le clavier virtuel continue d'apparaître quand vous tapez dans la barre de recherche.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODALE : MODIFICATIONS NON ENREGISTRÉES ================= -->
+  <div id="modal-unsaved" class="modal-backdrop hidden">
+    <div class="modal-card modal-compact">
+      <div class="modal-header">
+        <h3>💾 Annotations non enregistrées</h3>
+      </div>
+      <div class="modal-body">
+        <p>Voulez-vous enregistrer vos annotations au stylet en écrasant le fichier PDF avant de fermer cette partition ?</p>
+        <div class="modal-actions-end">
+          <button id="btn-unsaved-cancel" class="btn btn-ghost">Continuer à annoter</button>
+          <button id="btn-unsaved-discard" class="btn btn-danger-ghost">Quitter sans enregistrer</button>
+          <button id="btn-unsaved-save" class="btn btn-gold">💾 Enregistrer &amp; écraser</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast de notification discret -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- Moteurs PDF mis en cache par le Service Worker pour un usage 100 % hors-ligne -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" crossorigin="anonymous"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" crossorigin="anonymous"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
