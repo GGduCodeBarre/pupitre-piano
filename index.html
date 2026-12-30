@@ -39,11 +39,18 @@
         <button id="btn-open-settings" class="btn btn-ghost" title="Profils, paramètres, pédale et dossier">
           ⚙️ Paramètres
         </button>
-        <input id="fallback-dir-input" type="file" webkitdirectory multiple accept=".pdf,application/pdf" class="hidden" />
+        <input
+          id="fallback-dir-input"
+          type="file"
+          webkitdirectory
+          multiple
+          accept=".pdf,.jpg,.jpeg,.png,.webp,.bmp,.gif,application/pdf,image/*"
+          class="hidden"
+        />
       </div>
     </header>
 
-    <!-- Barre de progression discrète lors de l'indexation initiale -->
+    <!-- Barre de progression discrète lors de l'indexation -->
     <div id="scan-progress-bar" class="scan-progress hidden">
       <div class="scan-progress-track">
         <div id="scan-progress-fill" class="scan-progress-fill" style="width: 0%"></div>
@@ -61,7 +68,7 @@
               <input
                 id="search-input"
                 type="search"
-                placeholder="Rechercher une partition…"
+                placeholder="Rechercher une partition (PDF ou image)…"
                 autocomplete="off"
               />
               <button id="btn-clear-search" class="icon-clear hidden" title="Effacer">✕</button>
@@ -108,7 +115,7 @@
                 <button class="sort-seg-btn active" data-sort="az">A → Z</button>
                 <button class="sort-seg-btn" data-sort="za">Z → A</button>
                 <button class="sort-seg-btn" data-sort="recent">Récents</button>
-                <button class="sort-seg-btn" data-sort="modified">Date PDF</button>
+                <button class="sort-seg-btn" data-sort="modified">Date</button>
               </div>
             </div>
 
@@ -126,6 +133,11 @@
           </div>
         </div>
 
+        <!-- Bannière ponctuelle si migration v2 -> v3 après redémarrage tablette pour indexer les nouvelles images -->
+        <button id="btn-upgrade-scan-images" class="upgrade-images-banner hidden" type="button">
+          🖼️ Touchez ici une fois pour ajouter les images (JPG, PNG…) de votre dossier
+        </button>
+
         <!-- Liste défilante des partitions -->
         <div id="score-list" class="score-list"></div>
       </section>
@@ -136,7 +148,7 @@
           <div class="preview-empty-card">
             <span class="preview-empty-glyph">🎹</span>
             <h2>Aperçu de la partition</h2>
-            <p class="tuto-hint">Sélectionnez une partition dans la colonne de gauche pour prévisualiser sa première page.</p>
+            <p class="tuto-hint">Sélectionnez une partition (PDF ou image) dans la colonne de gauche pour l'afficher ici.</p>
           </div>
         </div>
 
@@ -184,7 +196,7 @@
             </div>
           </div>
 
-          <!-- Zone d'aperçu visuel de la page 1 -->
+          <!-- Zone d'aperçu visuel de la page 1 / de l'image -->
           <div id="preview-stage" class="preview-stage">
             <div id="preview-loading" class="preview-loading hidden">Chargement…</div>
             <div class="preview-paper-wrap">
@@ -251,7 +263,7 @@
         <button id="btn-undo" class="btn-icon btn-sm" title="Annuler" disabled>↶</button>
         <button id="btn-redo" class="btn-icon btn-sm" title="Rétablir" disabled>↷</button>
 
-        <button id="btn-save-pdf" class="btn btn-save btn-sm" title="Enregistrer en écrasant le PDF original">
+        <button id="btn-save-pdf" class="btn btn-save btn-sm" title="Enregistrer en écrasant le fichier original (PDF ou image)">
           <span id="save-btn-label">💾 Enregistrer</span>
           <span id="unsaved-dot" class="unsaved-dot hidden">●</span>
         </button>
@@ -346,6 +358,7 @@
 
     <!-- Pilule flottante en mode Plein Écran Pupitre -->
     <div id="floating-pupitre-pill" class="floating-pill hidden">
+      <button id="btn-pill-back" class="pill-nav" title="Retourner à la liste">←</button>
       <button id="btn-pill-prev" class="pill-nav">◀</button>
       <span id="pill-page-text" class="pill-page">1 / 1</span>
       <button id="btn-pill-next" class="pill-nav">▶</button>
@@ -464,7 +477,7 @@
                   <option value="az">A → Z</option>
                   <option value="za">Z → A</option>
                   <option value="recent">Consultés récemment</option>
-                  <option value="modified">Date de modification PDF</option>
+                  <option value="modified">Date de modification</option>
                 </select>
               </div>
 
@@ -538,7 +551,7 @@
               <label class="setting-row">
                 <div class="setting-text">
                   <span class="setting-title">Enregistrer automatiquement les annotations en quittant</span>
-                  <span class="setting-help tuto-hint">Écrase directement le PDF sans afficher de fenêtre de confirmation au retour à la liste.</span>
+                  <span class="setting-help tuto-hint">Écrase directement le fichier sans afficher de fenêtre de confirmation au retour à la liste.</span>
                 </div>
                 <input type="checkbox" id="chk-autosave-exit" class="toggle-switch" />
               </label>
@@ -579,12 +592,12 @@
           </div>
         </div>
 
-        <!-- ONGLET 3 : DOSSIER DES PARTITIONS, SAUVEGARDE & MISE À JOUR -->
+        <!-- ONGLET 3 : DOSSIER DES PARTITIONS (PDF + IMAGES), SAUVEGARDE & MISE À JOUR -->
         <div id="tab-folder" class="settings-pane hidden">
           <div class="settings-section">
-            <h4 class="section-heading">Dossier local des partitions</h4>
+            <h4 class="section-heading">Dossier local des partitions (PDF &amp; Images)</h4>
             <p class="modal-desc tuto-hint">
-              Vos partitions sont mémorisées et mises en cache dans la tablette pour s'afficher instantanément dès l'ouverture de l'application, sans redemander le dossier.
+              Formats pris en charge : <strong>PDF, JPG, JPEG, PNG, WebP, BMP, GIF</strong>. Vos fichiers sont mis en cache local pour s'afficher instantanément à chaque ouverture.
             </p>
 
             <div class="folder-status-card">
@@ -621,7 +634,7 @@
         <h3>💾 Annotations non enregistrées</h3>
       </div>
       <div class="modal-body">
-        <p>Voulez-vous enregistrer vos annotations en écrasant le fichier PDF avant de revenir à la liste ?</p>
+        <p>Voulez-vous enregistrer vos annotations en écrasant le fichier original avant de revenir à la liste ?</p>
         <div class="modal-actions-end">
           <button id="btn-unsaved-cancel" class="btn btn-ghost">Continuer</button>
           <button id="btn-unsaved-discard" class="btn btn-danger-ghost">Ignorer</button>

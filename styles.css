@@ -1,5 +1,5 @@
 /* ==========================================================================
-   PUPITRE PIANO v2.0 — Feuille de style optimisée Tablette 12.4" (Samsung S7 FE)
+   PUPITRE PIANO v3.0 (PDF & Images) — Optimisé Tablette 12.4" (Samsung S7 FE)
    ========================================================================== */
 :root {
   --bg-deep: #0b0f15;
@@ -59,7 +59,6 @@ input, select, textarea {
   display: none !important;
 }
 
-/* Masquage intégral de tous les commentaires/aides de tutoriel si activé dans le profil */
 body.hide-tutorials .tuto-hint {
   display: none !important;
 }
@@ -165,7 +164,6 @@ body.hide-tutorials .tuto-hint {
   min-width: 0;
 }
 
-/* Quick 1-tap Profile Switcher Pills (Donna / Gaëtan / ...) */
 .quick-profiles-bar {
   display: flex;
   align-items: center;
@@ -466,7 +464,6 @@ body.hide-tutorials .tuto-hint {
   width: 100%;
 }
 
-/* Grille 2x2 spacieuse : aucun texte ("Modifiés", "Maîtrisé") ne peut être coupé */
 .filter-grid-2x2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -524,7 +521,6 @@ body.hide-tutorials .tuto-hint {
   color: #93c5fd;
 }
 
-/* Barre segmentée d'ordre de tri : A -> Z, Z -> A, Récents, Date PDF */
 .sort-segmented {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -583,6 +579,23 @@ body.hide-tutorials .tuto-hint {
   font-weight: 600;
   cursor: pointer;
   padding: 0;
+}
+
+.upgrade-images-banner {
+  margin: 6px 10px 2px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(59, 130, 246, 0.55);
+  background: rgba(59, 130, 246, 0.16);
+  color: #bfdbfe;
+  font-size: 0.79rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  line-height: 1.35;
+}
+.upgrade-images-banner:hover {
+  background: rgba(59, 130, 246, 0.25);
 }
 
 /* ================= SCORE LIST ================= */
@@ -676,6 +689,10 @@ body.hide-tutorials .tuto-hint {
   background: rgba(229, 169, 60, 0.18);
   color: var(--gold);
 }
+.badge-img {
+  background: rgba(14, 165, 233, 0.18);
+  color: #7dd3fc;
+}
 
 .score-open-quick {
   height: 30px;
@@ -721,7 +738,7 @@ body.hide-tutorials .tuto-hint {
   align-items: center;
 }
 
-/* ================= RIGHT PANEL : PAGE 1 PREVIEW ================= */
+/* ================= RIGHT PANEL : PAGE 1 / IMAGE PREVIEW ================= */
 .preview-empty {
   flex: 1;
   display: flex;
@@ -1087,7 +1104,6 @@ body.hide-tutorials .tuto-hint {
   cursor: pointer;
 }
 
-/* Grille 20 couleurs (5 colonnes x 4 lignes bien aérées pour le doigt/stylet) */
 .swatches-grid-20 {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
@@ -1258,7 +1274,6 @@ body.hide-tutorials .tuto-hint {
   overflow: hidden;
 }
 
-/* Page jump slider */
 .page-jump-popover {
   position: fixed;
   top: 58px;
@@ -1280,7 +1295,6 @@ body.hide-tutorials .tuto-hint {
   accent-color: var(--gold);
 }
 
-/* Floating mini-pill in Fullscreen Pupitre mode */
 .floating-pill {
   position: fixed;
   top: 10px;
@@ -1314,7 +1328,6 @@ body.hide-tutorials .tuto-hint {
   padding: 0 4px;
 }
 
-/* Reader Stage & Canvases */
 .reader-stage {
   flex: 1;
   min-height: 0;
@@ -1358,7 +1371,6 @@ body.hide-tutorials .tuto-hint {
   cursor: crosshair;
 }
 
-/* Visual feedback when Bluetooth pedal turns page */
 .pedal-flash {
   position: fixed;
   top: 0;
@@ -1496,7 +1508,6 @@ body.hide-tutorials .tuto-hint {
   background: #ec4899;
 }
 
-/* Profiles List */
 .profiles-list {
   display: flex;
   flex-direction: column;
@@ -1589,7 +1600,6 @@ body.hide-tutorials .tuto-hint {
   transform: scale(1.12);
 }
 
-/* Settings Rows per Active Profile */
 .settings-list {
   display: flex;
   flex-direction: column;
@@ -1630,7 +1640,6 @@ body.hide-tutorials .tuto-hint {
   flex-shrink: 0;
 }
 
-/* Folder & Maintenance Card */
 .folder-status-card {
   padding: 14px;
   border-radius: var(--radius-sm);
@@ -1661,7 +1670,6 @@ body.hide-tutorials .tuto-hint {
   gap: 8px;
 }
 
-/* Pedal Tab */
 .pedal-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1727,7 +1735,6 @@ body.hide-tutorials .tuto-hint {
   flex-wrap: wrap;
 }
 
-/* ================= TOAST ================= */
 .toast-container {
   position: fixed;
   bottom: 18px;
@@ -1755,7 +1762,6 @@ body.hide-tutorials .tuto-hint {
   to { opacity: 1; transform: translateY(0); }
 }
 
-/* Portrait tablet responsive tweaks (800 x 1280) */
 @media (max-width: 960px) {
   .left-panel {
     width: 45%;

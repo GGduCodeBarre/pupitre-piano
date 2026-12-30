@@ -1,7 +1,7 @@
 {
-  "name": "Pupitre Piano — Partitions & Annotations S Pen",
+  "name": "Pupitre Piano — Partitions PDF & Images",
   "short_name": "Pupitre Piano",
-  "description": "Bibliothèque hors-ligne de partitions PDF avec profils Donna & Gaëtan, favoris, pédale Bluetooth, annotations S Pen et texte clavier.",
+  "description": "Bibliothèque hors-ligne de partitions PDF et Images (JPG, PNG, WebP) avec profils Donna & Gaëtan, pédale Bluetooth, annotations S Pen et texte clavier.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pupitre-piano-cache-v2.0.0';
+const CACHE_NAME = 'pupitre-piano-cache-v4.0.0';
 
 const LOCAL_ASSETS = [
   './',

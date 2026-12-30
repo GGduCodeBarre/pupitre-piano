@@ -1,5 +1,6 @@
 /* ============================================================================
-   PUPITRE PIANO v2.0 — PWA Hors-Ligne (Samsung Galaxy Tab S7 FE, S Pen & Clavier)
+   PUPITRE PIANO v4.0 — PWA Hors-Ligne (PDF + Images JPG/PNG/WebP/BMP/GIF)
+   Samsung Galaxy Tab S7 FE, S Pen, Texte Clavier & Pédale Bluetooth
    ============================================================================ */
 (() => {
   'use strict';
@@ -8,8 +9,11 @@
   const PDF_WORKER_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
   const DB_NAME = 'PupitrePianoDB';
   const DB_VERSION = 2;
+  const CATALOG_VERSION = 3; // v3 inclut PDF + Images
   const LIST_CHUNK_SIZE = 120;
-  const MAX_CACHED_PDF_BYTES = 25 * 1024 * 1024; // 25 Mo max par fichier en cache miroir
+  const MAX_CACHED_FILE_BYTES = 25 * 1024 * 1024; // 25 Mo max par fichier en cache miroir
+
+  const SUPPORTED_EXT_REGEX = /\.(pdf|jpe?g|png|webp|bmp|gif)$/i;
 
   const DEFAULT_PEDAL_PREV = ['ArrowLeft', 'ArrowUp', 'PageUp', 'Backspace'];
   const DEFAULT_PEDAL_NEXT = ['ArrowRight', 'ArrowDown', 'PageDown', ' ', 'Space', 'Enter'];
@@ -37,6 +41,52 @@
     { hex: '#ec4899', name: 'Rose vif' },
     { hex: '#f472b6', name: 'Rose pastel' }
   ];
+
+  function getMediaInfoFromFileName(fileName) {
+    const lower = (fileName || '').toLowerCase();
+    if (lower.endsWith('.pdf')) {
+      return { mediaType: 'pdf', mimeType: 'application/pdf', formatBadge: 'PDF' };
+    }
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+      return { mediaType: 'image', mimeType: 'image/jpeg', formatBadge: 'JPG' };
+    }
+    if (lower.endsWith('.png')) {
+      return { mediaType: 'image', mimeType: 'image/png', formatBadge: 'PNG' };
+    }
+    if (lower.endsWith('.webp')) {
+      return { mediaType: 'image', mimeType: 'image/webp', formatBadge: 'WEBP' };
+    }
+    if (lower.endsWith('.bmp')) {
+      return { mediaType: 'image', mimeType: 'image/bmp', formatBadge: 'BMP' };
+    }
+    if (lower.endsWith('.gif')) {
+      return { mediaType: 'image', mimeType: 'image/gif', formatBadge: 'GIF' };
+    }
+    return null;
+  }
+
+  function stripSupportedExt(fileName) {
+    return (fileName || '').replace(SUPPORTED_EXT_REGEX, '');
+  }
+
+  function loadImageFromBytes(uint8Bytes, mimeType = 'image/png') {
+    return new Promise((resolve, reject) => {
+      const blob = new Blob([uint8Bytes], { type: mimeType || 'image/png' });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = async () => {
+        try {
+          if (img.decode) await img.decode();
+        } catch (_) {}
+        resolve({ img, url });
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('Fichier image illisible'));
+      };
+      img.src = url;
+    });
+  }
 
   function createDefaultProfileSettings(overrides = {}) {
     return Object.assign({
@@ -100,7 +150,7 @@
     folderName: '',
     bgCacheAbort: 0,
 
-    scores: [],
+    scores: [], // [{ id, name, fileName, folder, mediaType, mimeType, formatBadge, handle, fileObj, memoryBytes, lastModified, size, pageCount }]
     filteredScores: [],
     renderedCount: 0,
     selectedScoreId: null,
@@ -114,7 +164,7 @@
 
     // Données persistantes multi-profils (Donna & Gaëtan par défaut)
     appData: {
-      schemaVersion: 2,
+      schemaVersion: 3,
       activeProfileId: 'p_donna',
       profiles: createDefaultProfiles(),
       pedal: {
@@ -127,11 +177,14 @@
     previewCache: new Map(),
     previewTaskToken: 0,
 
-    // Lecteur Plein Écran, S Pen & Texte Clavier
+    // Lecteur Plein Écran (PDF & Images), S Pen & Texte Clavier
     reader: {
       isOpen: false,
       score: null,
+      mediaType: 'pdf', // 'pdf' | 'image'
       pdfDoc: null,
+      imgEl: null,
+      imgObjectUrl: null,
       baseBytes: null,
       pageNum: 1,
       pageCount: 1,
@@ -149,14 +202,13 @@
       drawing: null,
       textEditor: {
         active: false,
-        editingIndex: -1, // -1 = nouveau texte, >= 0 = index existant dans strokesByPage[pageNum]
+        editingIndex: -1,
         xNorm: 0.2,
         yNorm: 0.2,
         originalItem: null,
         dragging: null
       },
       lastTapTime: 0,
-      lastTapPos: null,
 
       renderToken: 0,
       wakeLock: null,
@@ -165,7 +217,11 @@
 
     learningPedalSide: null,
     deferredInstallPrompt: null,
-    backupTimer: null
+    backupTimer: null,
+
+    // Synchronisation avec le bouton Retour système Android (chevron < Samsung)
+    historyView: null, // null | 'reader' | 'settings'
+    ignorePopCount: 0
   };
 
   /* -------------------- RACCOURCIS DOM SÉCURISÉS -------------------- */
@@ -186,7 +242,7 @@
     }
   }
 
-  /* -------------------- INDEXEDDB (v2 avec pdfCache) -------------------- */
+  /* -------------------- INDEXEDDB -------------------- */
   function openDatabase() {
     return new Promise((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -194,8 +250,8 @@
         const db = e.target.result;
         if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
         if (!db.objectStoreNames.contains('strokes')) db.createObjectStore('strokes');
-        if (!db.objectStoreNames.contains('cleanPdfs')) db.createObjectStore('cleanPdfs');
-        if (!db.objectStoreNames.contains('pdfCache')) db.createObjectStore('pdfCache');
+        if (!db.objectStoreNames.contains('cleanPdfs')) db.createObjectStore('cleanPdfs'); // stocke la base vierge (PDF ou Image)
+        if (!db.objectStoreNames.contains('pdfCache')) db.createObjectStore('pdfCache');   // cache miroir binaire (PDF ou Image)
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -326,7 +382,7 @@
     return Object.values(strokesByPage).some((arr) => Array.isArray(arr) && arr.length > 0);
   }
 
-  /* -------------------- MIGRATION DOUCE v1 -> v2 (DONNA & GAËTAN) -------------------- */
+  /* -------------------- MIGRATION DOUCE DES PROFILS -------------------- */
   function migrateAndNormalizeAppData(raw) {
     if (!raw || !Array.isArray(raw.profiles) || raw.profiles.length === 0) {
       return state.appData;
@@ -349,8 +405,6 @@
 
     let activeId = raw.activeProfileId || profiles[0].id;
 
-    // Si l'utilisateur vient de la v1 avec uniquement le profil générique "Pianiste 1",
-    // on le convertit en Donna (rose) en conservant ses favoris/essais et on ajoute Gaëtan (bleu) !
     if (profiles.length === 1 && (profiles[0].id === 'p_default' || profiles[0].name === 'Pianiste 1')) {
       profiles[0].id = 'p_donna';
       profiles[0].name = 'Donna';
@@ -375,7 +429,7 @@
     }
 
     return {
-      schemaVersion: 2,
+      schemaVersion: 3,
       activeProfileId: activeId,
       profiles,
       pedal: {
@@ -386,7 +440,7 @@
     };
   }
 
-  /* -------------------- SERVICE WORKER & MOTEURS PDF HORS-LIGNE -------------------- */
+  /* -------------------- SERVICE WORKER & MOTEURS HORS-LIGNE -------------------- */
   async function initOfflineCapabilities() {
     if (navigator.storage && navigator.storage.persist) {
       navigator.storage.persist().catch(() => {});
@@ -399,12 +453,11 @@
         state.swReg = reg;
         swReady = true;
 
-        // Rechargement automatique propre lorsqu'une mise à jour GitHub Pages est détectée
         let refreshing = false;
         navigator.serviceWorker.addEventListener('controllerchange', () => {
           if (refreshing) return;
           if (state.reader.isOpen && state.reader.dirty) {
-            showToast('Mise à jour prête : elle sera active à la prochaine ouverture.');
+            showToast('Mise à jour prête pour la prochaine ouverture.');
             return;
           }
           refreshing = true;
@@ -461,8 +514,7 @@
         await Promise.all(keys.map((k) => caches.delete(k)));
       }
       window.location.reload();
-    } catch (err) {
-      console.warn('Mise à jour manuelle:', err);
+    } catch (_) {
       window.location.reload();
     }
   }
@@ -482,11 +534,15 @@
       name: s.name,
       fileName: s.fileName,
       folder: s.folder,
+      mediaType: s.mediaType || 'pdf',
+      mimeType: s.mimeType || 'application/pdf',
+      formatBadge: s.formatBadge || 'PDF',
       lastModified: s.lastModified || 0,
       size: s.size || 0,
-      pageCount: s.pageCount || null
+      pageCount: s.pageCount || (s.mediaType === 'image' ? 1 : null)
     }));
     await dbPut('kv', 'cachedCatalog', {
+      catalogVersion: CATALOG_VERSION,
       folderName: state.folderName,
       updatedAt: Date.now(),
       scores: serializable
@@ -506,7 +562,7 @@
       const fh = await state.dirHandle.getFileHandle(BACKUP_FILENAME, { create: true });
       const writable = await fh.createWritable();
       const payload = JSON.stringify({
-        version: 2,
+        version: 3,
         exportedAt: Date.now(),
         appData: state.appData
       }, null, 2);
@@ -533,7 +589,7 @@
     } catch (_) {}
   }
 
-  /* -------------------- DOSSIER LOCAL & CACHE MIROIR AUTOMATIQUE -------------------- */
+  /* -------------------- DOSSIER LOCAL (PDF + IMAGES) & CACHE MIROIR -------------------- */
   function updateFolderStatusUI() {
     const badge = $('folder-name-badge');
     if (badge) {
@@ -549,14 +605,16 @@
     if (titleEl && metaEl) {
       if (state.folderName) {
         titleEl.textContent = `📁 ${state.folderName}`;
+        const pdfCount = state.scores.filter((s) => s.mediaType === 'pdf').length;
+        const imgCount = state.scores.filter((s) => s.mediaType === 'image').length;
         const modeNote = state.dirMode === 'fsa'
-          ? 'Accès direct actif (lecture & écrasement PDF)'
+          ? 'Accès direct actif (lecture & écrasement)'
           : state.dirMode === 'cached_fsa'
           ? 'Chargement instantané depuis la mémoire locale'
           : state.dirMode === 'demo'
           ? 'Mode démonstration'
           : 'Mode lecture locale';
-        metaEl.textContent = `${state.scores.length} partition${state.scores.length > 1 ? 's' : ''} · ${modeNote}`;
+        metaEl.textContent = `${state.scores.length} fichier${state.scores.length > 1 ? 's' : ''} (${pdfCount} PDF, ${imgCount} image${imgCount > 1 ? 's' : ''}) · ${modeNote}`;
       } else {
         titleEl.textContent = 'Aucun dossier configuré';
         metaEl.textContent = 'Choisissez une seule fois votre dossier de partitions.';
@@ -583,6 +641,7 @@
   }
 
   async function rescanCurrentFolder() {
+    setHidden('btn-upgrade-scan-images', true);
     if (state.dirHandle) {
       await scanFsaDirectory(state.dirHandle, { silent: false });
       return;
@@ -608,6 +667,7 @@
     state.dirMode = 'fsa';
     state.folderName = dirHandle.name || 'Partitions';
 
+    setHidden('btn-upgrade-scan-images', true);
     await dbPut('kv', 'dirHandle', dirHandle);
     updateFolderStatusUI();
 
@@ -632,10 +692,9 @@
     if (!silent) {
       setHidden(progressWrap, false);
       if (progressFill) progressFill.style.width = '5%';
-      if (progressText) progressText.textContent = 'Indexation des partitions…';
+      if (progressText) progressText.textContent = 'Indexation des PDF et images…';
     }
 
-    // Conserver pageCount déjà connu
     const prevPageCounts = new Map(state.scores.map((s) => [s.id, s.pageCount]));
 
     const rawEntries = [];
@@ -644,13 +703,19 @@
         if (name.startsWith('.') || name === BACKUP_FILENAME) continue;
         if (entry.kind === 'directory') {
           await walk(entry, prefix ? `${prefix}/${name}` : name);
-        } else if (entry.kind === 'file' && name.toLowerCase().endsWith('.pdf')) {
-          rawEntries.push({
-            handle: entry,
-            fileName: name,
-            folder: prefix || 'Racine',
-            relPath: prefix ? `${prefix}/${name}` : name
-          });
+        } else if (entry.kind === 'file') {
+          const info = getMediaInfoFromFileName(name);
+          if (info) {
+            rawEntries.push({
+              handle: entry,
+              fileName: name,
+              folder: prefix || 'Racine',
+              relPath: prefix ? `${prefix}/${name}` : name,
+              mediaType: info.mediaType,
+              mimeType: info.mimeType,
+              formatBadge: info.formatBadge
+            });
+          }
         }
       }
     }
@@ -668,15 +733,18 @@
           const file = await item.handle.getFile();
           return {
             id: item.relPath,
-            name: item.fileName.replace(/\.pdf$/i, ''),
+            name: stripSupportedExt(item.fileName),
             fileName: item.fileName,
             folder: item.folder,
+            mediaType: item.mediaType,
+            mimeType: item.mimeType,
+            formatBadge: item.formatBadge,
             handle: item.handle,
             fileObj: null,
             memoryBytes: null,
             lastModified: file.lastModified || 0,
             size: file.size || 0,
-            pageCount: prevPageCounts.get(item.relPath) || null
+            pageCount: item.mediaType === 'image' ? 1 : (prevPageCounts.get(item.relPath) || null)
           };
         } catch (_) {
           return null;
@@ -688,7 +756,7 @@
       if (!silent && progressFill && progressText) {
         const pct = total > 0 ? Math.round((Math.min(i + BATCH, total) / total) * 100) : 100;
         progressFill.style.width = `${pct}%`;
-        progressText.textContent = `${Math.min(i + BATCH, total)} / ${total} PDF`;
+        progressText.textContent = `${Math.min(i + BATCH, total)} / ${total} fichiers`;
       }
     }
 
@@ -698,26 +766,28 @@
 
     const prevCount = state.scores.length;
     state.scores = loadedScores;
+    setHidden('btn-upgrade-scan-images', true);
     await saveCatalogCache();
     updateFolderStatusUI();
     populateSubfolderSelect();
     applyFiltersAndRenderList(!state.selectedScoreId);
 
     if (!silent) {
-      showToast(`${loadedScores.length} partition${loadedScores.length > 1 ? 's' : ''} prête${loadedScores.length > 1 ? 's' : ''}`);
+      const imgCount = loadedScores.filter((s) => s.mediaType === 'image').length;
+      const suffix = imgCount > 0 ? ` (dont ${imgCount} image${imgCount > 1 ? 's' : ''})` : '';
+      showToast(`${loadedScores.length} partition${loadedScores.length > 1 ? 's' : ''} prête${loadedScores.length > 1 ? 's' : ''}${suffix}`);
     } else if (loadedScores.length !== prevCount && prevCount > 0) {
-      showToast(`Bibliothèque synchronisée (${loadedScores.length} partitions)`);
+      showToast(`Bibliothèque mise à jour (${loadedScores.length} partitions)`);
     }
 
-    // Mise en cache miroir silencieuse en tâche de fond pour ouverture instantanée sans permission au prochain démarrage
-    mirrorPdfsInBackground(loadedScores);
+    mirrorFilesInBackground(loadedScores);
   }
 
-  async function mirrorPdfsInBackground(scoresList) {
+  async function mirrorFilesInBackground(scoresList) {
     const token = ++state.bgCacheAbort;
     for (const sc of scoresList) {
       if (token !== state.bgCacheAbort) return;
-      if (!sc.handle || (sc.size && sc.size > MAX_CACHED_PDF_BYTES)) continue;
+      if (!sc.handle || (sc.size && sc.size > MAX_CACHED_FILE_BYTES)) continue;
       try {
         const existing = await dbGet('pdfCache', sc.id);
         if (existing && existing.lastModified === sc.lastModified && existing.bytes) {
@@ -729,39 +799,44 @@
           lastModified: file.lastModified || sc.lastModified,
           bytes
         });
-      } catch (_) {
-        // Ignorer silencieusement si quota ou fichier verrouillé
-      }
+      } catch (_) {}
       await new Promise((r) => setTimeout(r, 18));
     }
   }
 
   function handleFallbackDirectoryFiles(fileList) {
-    const files = Array.from(fileList || []).filter((f) => f.name.toLowerCase().endsWith('.pdf'));
-    if (files.length === 0) {
-      showToast('Aucun fichier PDF trouvé dans ce dossier.');
+    const validItems = [];
+    for (const file of Array.from(fileList || [])) {
+      const info = getMediaInfoFromFileName(file.name);
+      if (info) validItems.push({ file, info });
+    }
+    if (validItems.length === 0) {
+      showToast('Aucun fichier PDF ou image trouvé dans ce dossier.');
       return;
     }
     state.dirMode = 'fallback';
-    const firstRel = files[0].webkitRelativePath || '';
+    const firstRel = validItems[0].file.webkitRelativePath || '';
     state.folderName = firstRel.includes('/') ? firstRel.split('/')[0] : 'Dossier importé';
 
-    state.scores = files.map((file) => {
+    state.scores = validItems.map(({ file, info }) => {
       const rel = file.webkitRelativePath || file.name;
       const parts = rel.split('/');
       const sub = parts.length > 2 ? parts.slice(1, -1).join('/') : 'Racine';
       const id = parts.length > 1 ? parts.slice(1).join('/') : file.name;
       return {
         id,
-        name: file.name.replace(/\.pdf$/i, ''),
+        name: stripSupportedExt(file.name),
         fileName: file.name,
         folder: sub,
+        mediaType: info.mediaType,
+        mimeType: info.mimeType,
+        formatBadge: info.formatBadge,
         handle: null,
         fileObj: file,
         memoryBytes: null,
         lastModified: file.lastModified || Date.now(),
         size: file.size || 0,
-        pageCount: null
+        pageCount: info.mediaType === 'image' ? 1 : null
       };
     });
 
@@ -772,34 +847,31 @@
     showToast(`${state.scores.length} partitions chargées`);
   }
 
-  /* -------------------- LECTURE DES OCTETS PDF (AVEC CACHE INSTANTANÉ) -------------------- */
+  /* -------------------- LECTURE DES OCTETS (PDF OU IMAGE, AVEC CACHE INSTANTANÉ) -------------------- */
   async function readRawDiskBytes(score) {
     if (score.memoryBytes) {
       return new Uint8Array(score.memoryBytes.slice(0));
     }
 
-    // 1. Si le handle direct est actif, lecture disque fraîche + mise à jour cache
     if (score.handle && state.dirMode === 'fsa') {
       try {
         const f = await score.handle.getFile();
         score.lastModified = f.lastModified;
         score.size = f.size;
         const arr = new Uint8Array(await f.arrayBuffer());
-        if (arr.byteLength <= MAX_CACHED_PDF_BYTES) {
+        if (arr.byteLength <= MAX_CACHED_FILE_BYTES) {
           dbPut('pdfCache', score.id, { lastModified: f.lastModified, bytes: arr }).catch(() => {});
         }
         return arr;
       } catch (_) {}
     }
 
-    // 2. Lecture instantanée depuis le cache miroir IndexedDB (zéro popup même après redémarrage tablette !)
     const cached = await dbGet('pdfCache', score.id);
     if (cached && cached.bytes) {
       const raw = cached.bytes instanceof Uint8Array ? cached.bytes : new Uint8Array(cached.bytes);
       return new Uint8Array(raw.slice(0));
     }
 
-    // 3. Si le fichier n'était pas encore en cache miroir, reconnexion transparente sur le geste en cours
     if (state.savedDirHandle) {
       let perm = await state.savedDirHandle.queryPermission({ mode: 'readwrite' });
       if (perm !== 'granted') {
@@ -813,7 +885,7 @@
         score.lastModified = f.lastModified;
         score.size = f.size;
         const arr = new Uint8Array(await f.arrayBuffer());
-        if (arr.byteLength <= MAX_CACHED_PDF_BYTES) {
+        if (arr.byteLength <= MAX_CACHED_FILE_BYTES) {
           dbPut('pdfCache', score.id, { lastModified: f.lastModified, bytes: arr }).catch(() => {});
         }
         updateFolderStatusUI();
@@ -825,7 +897,7 @@
       return new Uint8Array(await score.fileObj.arrayBuffer());
     }
 
-    throw new Error('Fichier PDF inaccessible');
+    throw new Error('Fichier inaccessible');
   }
 
   async function ensureLiveFileWriteHandle(score) {
@@ -853,14 +925,14 @@
     return null;
   }
 
-  /* -------------------- PARTITIONS DE DÉMONSTRATION -------------------- */
+  /* -------------------- PARTITIONS DE DÉMO (2 PDF + 1 IMAGE PNG) -------------------- */
   async function loadDemoScores() {
     if (!window.PDFLib) {
       showToast('Moteur PDF en cours de chargement…');
       return;
     }
     const { PDFDocument, StandardFonts, rgb } = window.PDFLib;
-    const demoSpecs = [
+    const demoPdfSpecs = [
       {
         id: 'Chopin/Chopin - Nocturne Op. 9 No. 2.pdf',
         name: 'Chopin - Nocturne Op. 9 No. 2',
@@ -876,19 +948,11 @@
         tempo: 'Andante très expressif (9/8)',
         pages: 4,
         modifiedOffset: 1000 * 60 * 60 * 26
-      },
-      {
-        id: 'Bach/Bach - Prélude en Do Majeur BWV 846.pdf',
-        name: 'Bach - Prélude en Do Majeur BWV 846',
-        folder: 'Bach',
-        tempo: 'Moderato (4/4)',
-        pages: 2,
-        modifiedOffset: 1000 * 60 * 60 * 90
       }
     ];
 
     const created = [];
-    for (const spec of demoSpecs) {
+    for (const spec of demoPdfSpecs) {
       const doc = await PDFDocument.create();
       const fontBold = await doc.embedFont(StandardFonts.TimesRomanBold);
       const fontItalic = await doc.embedFont(StandardFonts.TimesRomanItalic);
@@ -945,6 +1009,9 @@
         name: spec.name,
         fileName: spec.name + '.pdf',
         folder: spec.folder,
+        mediaType: 'pdf',
+        mimeType: 'application/pdf',
+        formatBadge: 'PDF',
         handle: null,
         fileObj: null,
         memoryBytes: bytes,
@@ -954,6 +1021,94 @@
       });
     }
 
+    // 3e partition de démo : une partition au format IMAGE PNG
+    const imgCanvas = document.createElement('canvas');
+    imgCanvas.width = 1400;
+    imgCanvas.height = 1980;
+    const ictx = imgCanvas.getContext('2d');
+    ictx.fillStyle = '#ffffff';
+    ictx.fillRect(0, 0, imgCanvas.width, imgCanvas.height);
+    ictx.fillStyle = '#111827';
+    ictx.font = 'bold 42px Georgia, serif';
+    ictx.fillText('Erik Satie — Gymnopédie No. 1 (Partition Image)', 110, 145);
+    ictx.font = 'italic 27px Georgia, serif';
+    ictx.fillStyle = '#374151';
+    ictx.fillText('Lent et douloureux (3/4)', 110, 195);
+
+    ictx.strokeStyle = '#1f2937';
+    for (let sys = 0; sys < 4; sys++) {
+      const ty = 310 + sys * 390;
+      const by = ty + 140;
+      ictx.lineWidth = 4;
+      ictx.beginPath();
+      ictx.moveTo(110, ty);
+      ictx.lineTo(110, by + 72);
+      ictx.stroke();
+
+      ictx.lineWidth = 1.8;
+      for (let l = 0; l < 5; l++) {
+        ictx.beginPath();
+        ictx.moveTo(110, ty + l * 18);
+        ictx.lineTo(1290, ty + l * 18);
+        ictx.stroke();
+
+        ictx.beginPath();
+        ictx.moveTo(110, by + l * 18);
+        ictx.lineTo(1290, by + l * 18);
+        ictx.stroke();
+      }
+
+      for (let m = 1; m <= 4; m++) {
+        const bx = 110 + ((1290 - 110) / 4) * m;
+        ictx.lineWidth = m === 4 ? 3.2 : 1.8;
+        ictx.beginPath();
+        ictx.moveTo(bx, ty);
+        ictx.lineTo(bx, by + 72);
+        ictx.stroke();
+      }
+
+      ictx.fillStyle = '#111827';
+      for (let n = 0; n < 8; n++) {
+        const nx = 175 + n * 140;
+        const nyt = ty + 54 - ((n * 2 + sys) % 5) * 9;
+        const nyb = by + 54 - ((n + sys * 2) % 4) * 9;
+        ictx.beginPath();
+        ictx.ellipse(nx, nyt, 11, 8, -0.25, 0, Math.PI * 2);
+        ictx.fill();
+        ictx.lineWidth = 2.2;
+        ictx.beginPath();
+        ictx.moveTo(nx + 10, nyt);
+        ictx.lineTo(nx + 10, nyt - 54);
+        ictx.stroke();
+
+        ictx.beginPath();
+        ictx.ellipse(nx, nyb, 11, 8, -0.25, 0, Math.PI * 2);
+        ictx.fill();
+        ictx.beginPath();
+        ictx.moveTo(nx + 10, nyb);
+        ictx.lineTo(nx + 10, nyb - 50);
+        ictx.stroke();
+      }
+    }
+
+    const imgBlob = await new Promise((res) => imgCanvas.toBlob(res, 'image/png'));
+    const imgBytes = new Uint8Array(await imgBlob.arrayBuffer());
+    created.push({
+      id: 'Satie/Satie - Gymnopédie No. 1.png',
+      name: 'Satie - Gymnopédie No. 1',
+      fileName: 'Satie - Gymnopédie No. 1.png',
+      folder: 'Satie',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      formatBadge: 'PNG',
+      handle: null,
+      fileObj: null,
+      memoryBytes: imgBytes,
+      lastModified: Date.now() - 1000 * 60 * 15,
+      size: imgBytes.byteLength,
+      pageCount: 1
+    });
+
     state.dirMode = 'demo';
     state.folderName = 'Partitions de démo';
     state.scores = created;
@@ -961,8 +1116,8 @@
     updateFolderStatusUI();
     populateSubfolderSelect();
     applyFiltersAndRenderList(true);
-    setHidden('modal-settings', true);
-    showToast('3 partitions de démonstration chargées');
+    closeSettingsModal();
+    showToast('3 partitions de démo chargées (2 PDF + 1 image PNG)');
   }
 
   /* -------------------- FILTRES, TRI & LISTE DE GAUCHE -------------------- */
@@ -983,7 +1138,6 @@
       sel.appendChild(opt);
     }
     state.activeSubfolder = 'ALL';
-    // N'afficher le sélecteur de sous-dossier que s'il y a réellement des sous-dossiers
     const hasSubfolders = folders.length > 1 || (folders.length === 1 && folders[0] !== 'Racine');
     setHidden(row, !hasSubfolders);
   }
@@ -1031,7 +1185,7 @@
       }
 
       if (q) {
-        const hay = normalizeStr(`${s.name} ${s.folder} ${prof.memos[s.id] || ''}`);
+        const hay = normalizeStr(`${s.name} ${s.folder} ${s.formatBadge || ''} ${prof.memos[s.id] || ''}`);
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1102,7 +1256,7 @@
       <div class="empty-list-state">
         <div class="empty-icon">🎼</div>
         <h3>Configuration initiale du dossier</h3>
-        <p class="tuto-hint">Sélectionnez une seule fois votre dossier local de partitions PDF : toutes vos partitions chargeront ensuite directement à chaque ouverture.</p>
+        <p class="tuto-hint">Sélectionnez une seule fois votre dossier local de partitions (PDF, JPG, PNG, WebP…) : tout chargera ensuite directement à chaque ouverture.</p>
         <div class="empty-actions">
           ${hasSaved ? `<button id="btn-dyn-reconnect" class="btn btn-gold">📁 Charger mon dossier "${escapeHtml(state.savedDirHandle.name)}"</button>` : ''}
           <button id="btn-dyn-open" class="btn btn-primary">📁 Choisir le dossier de partitions</button>
@@ -1110,12 +1264,9 @@
         </div>
       </div>
     `;
-    const btnRec = $('btn-dyn-reconnect');
-    if (btnRec) btnRec.addEventListener('click', rescanCurrentFolder);
-    const btnOpen = $('btn-dyn-open');
-    if (btnOpen) btnOpen.addEventListener('click', openDirectoryPicker);
-    const btnDemo = $('btn-dyn-demo');
-    if (btnDemo) btnDemo.addEventListener('click', loadDemoScores);
+    $('btn-dyn-reconnect')?.addEventListener('click', rescanCurrentFolder);
+    $('btn-dyn-open')?.addEventListener('click', openDirectoryPicker);
+    $('btn-dyn-demo')?.addEventListener('click', loadDemoScores);
   }
 
   function renderNextScoreChunk() {
@@ -1143,6 +1294,10 @@
       else if (st === 'learning') statusHtml = '<span class="badge-mini badge-status-learning">🎯 En cours</span>';
       else if (st === 'mastered') statusHtml = '<span class="badge-mini badge-status-mastered">🏆 Maîtrisé</span>';
 
+      const formatHtml = s.mediaType === 'image'
+        ? `<span class="badge-mini badge-img">🖼️ ${escapeHtml(s.formatBadge || 'IMG')}</span>`
+        : '';
+
       const folderHtml = s.folder && s.folder !== 'Racine'
         ? `<span class="badge-mini">📂 ${escapeHtml(s.folder)}</span>`
         : '';
@@ -1160,6 +1315,7 @@
         <div class="score-main">
           <div class="score-name">${escapeHtml(s.name)}</div>
           <div class="score-sub">
+            ${formatHtml}
             ${folderHtml}
             ${statusHtml}
             ${inkHtml}
@@ -1190,7 +1346,7 @@
     state.renderedCount = limit;
   }
 
-  /* -------------------- APERÇU DE LA 1re PAGE À DROITE -------------------- */
+  /* -------------------- APERÇU À DROITE (1re PAGE PDF OU IMAGE) -------------------- */
   async function selectScore(scoreId) {
     const score = state.scores.find((s) => s.id === scoreId);
     if (!score) return;
@@ -1208,6 +1364,15 @@
     await renderFirstPagePreview(score);
   }
 
+  function formatPreviewPageBadgeText(score) {
+    if (score.mediaType === 'image') {
+      return `🖼️ ${score.formatBadge || 'Image'} · 1 page`;
+    }
+    return score.pageCount
+      ? `📄 ${score.pageCount} page${score.pageCount > 1 ? 's' : ''}`
+      : '📄 …';
+  }
+
   function updatePreviewMetadataUI(score) {
     const prof = getActiveProfile();
     const s = prof.settings;
@@ -1220,9 +1385,7 @@
 
     const pageCountEl = $('preview-page-count');
     if (pageCountEl) {
-      pageCountEl.textContent = score.pageCount
-        ? `📄 ${score.pageCount} page${score.pageCount > 1 ? 's' : ''}`
-        : '📄 …';
+      pageCountEl.textContent = formatPreviewPageBadgeText(score);
     }
 
     const dateEl = $('preview-file-date');
@@ -1261,7 +1424,7 @@
 
       score.pageCount = cached.pageCount;
       const pcEl = $('preview-page-count');
-      if (pcEl) pcEl.textContent = `📄 ${cached.pageCount} page${cached.pageCount > 1 ? 's' : ''}`;
+      if (pcEl) pcEl.textContent = formatPreviewPageBadgeText(score);
 
       const img = new Image();
       img.onload = () => {
@@ -1281,36 +1444,57 @@
       const rawBytes = await readRawDiskBytes(score);
       if (token !== state.previewTaskToken) return;
 
-      const loadingTask = window.pdfjsLib.getDocument({ data: rawBytes.slice(0) });
-      const pdfDoc = await loadingTask.promise;
-      if (token !== state.previewTaskToken) {
-        pdfDoc.destroy();
-        return;
-      }
-
-      if (score.pageCount !== pdfDoc.numPages) {
-        score.pageCount = pdfDoc.numPages;
-        saveCatalogCache().catch(() => {});
-      }
-      const pcEl = $('preview-page-count');
-      if (pcEl) pcEl.textContent = `📄 ${pdfDoc.numPages} page${pdfDoc.numPages > 1 ? 's' : ''}`;
-
-      const page1 = await pdfDoc.getPage(1);
-      const unscaled = page1.getViewport({ scale: 1 });
-      const scale = 860 / unscaled.width;
-      const viewport = page1.getViewport({ scale });
-
       const off = document.createElement('canvas');
-      off.width = Math.round(viewport.width);
-      off.height = Math.round(viewport.height);
       const offCtx = off.getContext('2d');
-      offCtx.fillStyle = '#ffffff';
-      offCtx.fillRect(0, 0, off.width, off.height);
 
-      await page1.render({ canvasContext: offCtx, viewport }).promise;
-      pdfDoc.destroy();
+      if (score.mediaType === 'image') {
+        score.pageCount = 1;
+        const { img, url } = await loadImageFromBytes(rawBytes, score.mimeType);
+        try {
+          if (token !== state.previewTaskToken) return;
+          const natW = img.naturalWidth || 1000;
+          const natH = img.naturalHeight || 1414;
+          const targetW = Math.min(960, natW);
+          const scale = targetW / natW;
+          off.width = Math.max(1, Math.round(natW * scale));
+          off.height = Math.max(1, Math.round(natH * scale));
+          offCtx.fillStyle = '#ffffff';
+          offCtx.fillRect(0, 0, off.width, off.height);
+          offCtx.drawImage(img, 0, 0, off.width, off.height);
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      } else {
+        const loadingTask = window.pdfjsLib.getDocument({ data: rawBytes.slice(0) });
+        const pdfDoc = await loadingTask.promise;
+        if (token !== state.previewTaskToken) {
+          pdfDoc.destroy();
+          return;
+        }
+
+        if (score.pageCount !== pdfDoc.numPages) {
+          score.pageCount = pdfDoc.numPages;
+          saveCatalogCache().catch(() => {});
+        }
+
+        const page1 = await pdfDoc.getPage(1);
+        const unscaled = page1.getViewport({ scale: 1 });
+        const scale = 860 / unscaled.width;
+        const viewport = page1.getViewport({ scale });
+
+        off.width = Math.round(viewport.width);
+        off.height = Math.round(viewport.height);
+        offCtx.fillStyle = '#ffffff';
+        offCtx.fillRect(0, 0, off.width, off.height);
+
+        await page1.render({ canvasContext: offCtx, viewport }).promise;
+        pdfDoc.destroy();
+      }
 
       if (token !== state.previewTaskToken) return;
+
+      const pcEl = $('preview-page-count');
+      if (pcEl) pcEl.textContent = formatPreviewPageBadgeText(score);
 
       canvas.width = off.width;
       canvas.height = off.height;
@@ -1368,7 +1552,96 @@
     }
   }
 
-  /* -------------------- LECTEUR PLEIN ÉCRAN & WAKE LOCK -------------------- */
+  /* -------------------- BOUTON RETOUR ANDROID / SAMSUNG (CHEVRON <) -------------------- */
+  function pushHistoryView(viewName, hashStr) {
+    if (state.historyView === viewName) return;
+    try {
+      if (state.historyView !== null) {
+        history.replaceState({ pupitreView: viewName }, '', hashStr);
+      } else {
+        history.pushState({ pupitreView: viewName }, '', hashStr);
+      }
+      state.historyView = viewName;
+    } catch (_) {}
+  }
+
+  function popHistoryViewSilently(expectedView = null) {
+    if (state.historyView === null) return;
+    if (expectedView && state.historyView !== expectedView) return;
+    state.historyView = null;
+    state.ignorePopCount += 1;
+    try {
+      history.back();
+    } catch (_) {
+      state.ignorePopCount = Math.max(0, state.ignorePopCount - 1);
+    }
+  }
+
+  function closeSettingsModal({ fromHistoryPop = false } = {}) {
+    state.learningPedalSide = null;
+    setHidden('modal-settings', true);
+    if (!fromHistoryPop) {
+      popHistoryViewSilently('settings');
+    }
+  }
+
+  async function handleAndroidBackPopState() {
+    if (state.ignorePopCount > 0) {
+      state.ignorePopCount -= 1;
+      return;
+    }
+
+    // Le navigateur vient de dépiler l'entrée courante suite à l'appui sur le chevron Retour (<)
+    const poppedView = state.historyView;
+    state.historyView = null;
+
+    // 1. Si la fenêtre Paramètres était ouverte, le chevron Retour la referme sans quitter l'application
+    const settingsModal = $('modal-settings');
+    if ((poppedView === 'settings' || (settingsModal && !settingsModal.classList.contains('hidden'))) && !state.reader.isOpen) {
+      closeSettingsModal({ fromHistoryPop: true });
+      return;
+    }
+
+    // 2. Si une partition est ouverte (même avec la barre d'outils masquée en plein écran !)
+    if (state.reader.isOpen) {
+      if (state.reader.textEditor.active) {
+        commitActiveTextEditor();
+      }
+      setHidden('ink-palette-popover', true);
+      setHidden('page-jump-popover', true);
+
+      // Si la boîte de confirmation d'annotations non enregistrées était déjà affichée, Retour l'annule
+      const unsavedModal = $('modal-unsaved');
+      if (unsavedModal && !unsavedModal.classList.contains('hidden')) {
+        setHidden(unsavedModal, true);
+        pushHistoryView('reader', '#partition');
+        return;
+      }
+
+      // Aucune modification en attente -> retour immédiat à la liste des partitions
+      if (!state.reader.dirty) {
+        await finalizeCloseReader({ fromHistoryPop: true });
+        return;
+      }
+
+      // Modifications en attente + sauvegarde automatique activée dans le profil -> sauvegarde et retour direct
+      if (getProfSettings().autoSaveOnExit) {
+        const ok = await saveAnnotationsOverwrite();
+        if (ok) {
+          await finalizeCloseReader({ fromHistoryPop: true });
+        } else {
+          pushHistoryView('reader', '#partition');
+        }
+        return;
+      }
+
+      // Modifications non enregistrées -> ré-armer l'état lecteur et afficher la demande de confirmation
+      pushHistoryView('reader', '#partition');
+      setHidden('modal-unsaved', false);
+    }
+  }
+
+  /* -------------------- LECTEUR PLEIN ÉCRAN (PDF & IMAGES) & WAKE LOCK -------------------- */
   async function acquireWakeLock() {
     if (!getProfSettings().keepScreenAwake) {
       await releaseWakeLock();
@@ -1394,40 +1667,70 @@
     }
   }
 
+  function cleanupReaderResources() {
+    if (state.reader.pdfDoc) {
+      try { state.reader.pdfDoc.destroy(); } catch (_) {}
+      state.reader.pdfDoc = null;
+    }
+    if (state.reader.imgObjectUrl) {
+      try { URL.revokeObjectURL(state.reader.imgObjectUrl); } catch (_) {}
+      state.reader.imgObjectUrl = null;
+    }
+    state.reader.imgEl = null;
+  }
+
   async function openReaderById(scoreId) {
     const score = state.scores.find((s) => s.id === scoreId);
     if (!score) return;
 
+    // Empiler l'état d'historique immédiatement pendant le geste tactile pour que le chevron Retour (<) Samsung fonctionne à coup sûr
+    pushHistoryView('reader', '#partition');
+
     try {
+      cleanupReaderResources();
+
       const savedStrokesRec = await dbGet('strokes', score.id);
       const savedCleanBytes = await dbGet('cleanPdfs', score.id);
 
-      let pdfBytesToDisplay;
+      let baseBytesToDisplay;
       let initialStrokes = {};
 
       if (savedCleanBytes && savedStrokesRec && savedStrokesRec.pages) {
         const rawClean = savedCleanBytes instanceof Uint8Array ? savedCleanBytes : new Uint8Array(savedCleanBytes);
-        pdfBytesToDisplay = new Uint8Array(rawClean.slice(0));
+        baseBytesToDisplay = new Uint8Array(rawClean.slice(0));
         initialStrokes = cloneStrokesMap(savedStrokesRec.pages);
       } else {
-        pdfBytesToDisplay = await readRawDiskBytes(score);
+        baseBytesToDisplay = await readRawDiskBytes(score);
         initialStrokes = {};
       }
 
-      const loadingTask = window.pdfjsLib.getDocument({ data: pdfBytesToDisplay.slice(0) });
-      const pdfDoc = await loadingTask.promise;
-
       const prof = getActiveProfile();
       const s = prof.settings;
+      let totalPages = 1;
+
+      if (score.mediaType === 'image') {
+        const { img, url } = await loadImageFromBytes(baseBytesToDisplay, score.mimeType);
+        state.reader.mediaType = 'image';
+        state.reader.imgEl = img;
+        state.reader.imgObjectUrl = url;
+        state.reader.pdfDoc = null;
+        totalPages = 1;
+      } else {
+        const loadingTask = window.pdfjsLib.getDocument({ data: baseBytesToDisplay.slice(0) });
+        const pdfDoc = await loadingTask.promise;
+        state.reader.mediaType = 'pdf';
+        state.reader.pdfDoc = pdfDoc;
+        totalPages = pdfDoc.numPages;
+      }
+
       const prevSession = prof.recentOpened[score.id];
-      const startPage = (s.resumeLastPage && prevSession?.lastPage && prevSession.lastPage <= pdfDoc.numPages)
+      const startPage = (s.resumeLastPage && prevSession?.lastPage && prevSession.lastPage <= totalPages)
         ? prevSession.lastPage
         : 1;
 
       state.reader.score = score;
-      state.reader.pdfDoc = pdfDoc;
-      state.reader.baseBytes = pdfBytesToDisplay;
-      state.reader.pageCount = pdfDoc.numPages;
+      state.reader.baseBytes = baseBytesToDisplay;
+      state.reader.pageCount = totalPages;
       state.reader.pageNum = startPage;
       state.reader.zoomFactor = 1.0;
       state.reader.strokesByPage = initialStrokes;
@@ -1437,7 +1740,7 @@
       state.reader.isOpen = true;
       closeActiveTextEditor(false);
 
-      score.pageCount = pdfDoc.numPages;
+      score.pageCount = totalPages;
       prof.recentOpened[score.id] = { ts: Date.now(), lastPage: startPage };
       saveAppState(true);
 
@@ -1447,10 +1750,10 @@
       const rt = $('reader-title');
       if (rt) rt.textContent = score.name;
       const rpt = $('reader-page-total');
-      if (rpt) rpt.textContent = pdfDoc.numPages;
+      if (rpt) rpt.textContent = totalPages;
       const ps = $('page-slider');
       if (ps) {
-        ps.max = pdfDoc.numPages;
+        ps.max = totalPages;
         ps.value = startPage;
       }
       const psv = $('page-slider-val');
@@ -1465,7 +1768,10 @@
       await renderCurrentReaderPage();
     } catch (err) {
       console.error('Erreur ouverture partition:', err);
-      showToast("Impossible d'ouvrir ce fichier PDF");
+      if (!state.reader.isOpen) {
+        popHistoryViewSilently('reader');
+      }
+      showToast("Impossible d'ouvrir cette partition");
     }
   }
 
@@ -1504,21 +1810,22 @@
     setHidden('modal-unsaved', false);
   }
 
-  async function finalizeCloseReader() {
+  async function finalizeCloseReader({ fromHistoryPop = false } = {}) {
     closeActiveTextEditor(false);
     setHidden('modal-unsaved', true);
     setHidden('ink-palette-popover', true);
     setHidden('page-jump-popover', true);
 
-    if (state.reader.pdfDoc) {
-      try { state.reader.pdfDoc.destroy(); } catch (_) {}
-    }
-    state.reader.pdfDoc = null;
+    cleanupReaderResources();
     state.reader.isOpen = false;
     await releaseWakeLock();
 
     toggleClass('reader-view', 'active', false);
     toggleClass('library-view', 'active', true);
+
+    if (!fromHistoryPop) {
+      popHistoryViewSilently('reader');
+    }
 
     applyFiltersAndRenderList(false);
     if (state.selectedScoreId) {
@@ -1530,9 +1837,12 @@
     }
   }
 
-  /* -------------------- RENDU DE PAGE SANS SCINTILLEMENT -------------------- */
+  /* -------------------- RENDU DE PAGE (PDF & IMAGE) SANS SCINTILLEMENT -------------------- */
   async function renderCurrentReaderPage() {
-    if (!state.reader.isOpen || !state.reader.pdfDoc) return;
+    if (!state.reader.isOpen) return;
+    if (state.reader.mediaType === 'pdf' && !state.reader.pdfDoc) return;
+    if (state.reader.mediaType === 'image' && !state.reader.imgEl) return;
+
     const token = ++state.reader.renderToken;
     const pageNum = state.reader.pageNum;
 
@@ -1553,32 +1863,53 @@
     const stage = $('reader-stage');
     const availW = Math.max(280, stage.clientWidth - 18);
     const availH = Math.max(280, stage.clientHeight - 18);
-
-    const page = await state.reader.pdfDoc.getPage(pageNum);
-    if (token !== state.reader.renderToken) return;
-
-    const baseVp = page.getViewport({ scale: 1 });
     const fitMode = getProfSettings().fitMode;
-    const fitScale = fitMode === 'width'
-      ? availW / baseVp.width
-      : Math.min(availW / baseVp.width, availH / baseVp.height);
-
-    const cssScale = fitScale * state.reader.zoomFactor;
-    const cssWidth = Math.round(baseVp.width * cssScale);
-    const cssHeight = Math.round(baseVp.height * cssScale);
-
     const dpr = Math.min(window.devicePixelRatio || 1, 2.2);
-    const renderVp = page.getViewport({ scale: cssScale * dpr });
 
     const off = document.createElement('canvas');
-    off.width = Math.round(renderVp.width);
-    off.height = Math.round(renderVp.height);
     const offCtx = off.getContext('2d');
-    offCtx.fillStyle = '#ffffff';
-    offCtx.fillRect(0, 0, off.width, off.height);
+    let cssWidth = 600;
+    let cssHeight = 850;
 
-    await page.render({ canvasContext: offCtx, viewport: renderVp }).promise;
-    if (token !== state.reader.renderToken) return;
+    if (state.reader.mediaType === 'image') {
+      const img = state.reader.imgEl;
+      const natW = img.naturalWidth || 1200;
+      const natH = img.naturalHeight || 1700;
+      const fitScale = fitMode === 'width'
+        ? availW / natW
+        : Math.min(availW / natW, availH / natH);
+
+      const cssScale = fitScale * state.reader.zoomFactor;
+      cssWidth = Math.max(1, Math.round(natW * cssScale));
+      cssHeight = Math.max(1, Math.round(natH * cssScale));
+
+      off.width = Math.max(1, Math.round(cssWidth * dpr));
+      off.height = Math.max(1, Math.round(cssHeight * dpr));
+      offCtx.fillStyle = '#ffffff';
+      offCtx.fillRect(0, 0, off.width, off.height);
+      offCtx.drawImage(img, 0, 0, off.width, off.height);
+    } else {
+      const page = await state.reader.pdfDoc.getPage(pageNum);
+      if (token !== state.reader.renderToken) return;
+
+      const baseVp = page.getViewport({ scale: 1 });
+      const fitScale = fitMode === 'width'
+        ? availW / baseVp.width
+        : Math.min(availW / baseVp.width, availH / baseVp.height);
+
+      const cssScale = fitScale * state.reader.zoomFactor;
+      cssWidth = Math.round(baseVp.width * cssScale);
+      cssHeight = Math.round(baseVp.height * cssScale);
+
+      const renderVp = page.getViewport({ scale: cssScale * dpr });
+      off.width = Math.round(renderVp.width);
+      off.height = Math.round(renderVp.height);
+      offCtx.fillStyle = '#ffffff';
+      offCtx.fillRect(0, 0, off.width, off.height);
+
+      await page.render({ canvasContext: offCtx, viewport: renderVp }).promise;
+      if (token !== state.reader.renderToken) return;
+    }
 
     state.reader.cssWidth = cssWidth;
     state.reader.cssHeight = cssHeight;
@@ -1616,7 +1947,7 @@
   }
 
   function goToPage(targetPage, fromPedalSide = null) {
-    if (!state.reader.isOpen || !state.reader.pdfDoc) return;
+    if (!state.reader.isOpen) return;
     commitActiveTextEditor();
 
     const clamped = Math.max(1, Math.min(state.reader.pageCount, targetPage));
@@ -1672,8 +2003,10 @@
     };
   }
 
-  function renderStrokeListOntoCanvas(ctx, strokes, wPx, hPx, skipIndex = -1) {
-    ctx.clearRect(0, 0, wPx, hPx);
+  function renderStrokeListOntoCanvas(ctx, strokes, wPx, hPx, skipIndex = -1, useMultiplyForHighlighter = false) {
+    if (!useMultiplyForHighlighter) {
+      ctx.clearRect(0, 0, wPx, hPx);
+    }
     if (!Array.isArray(strokes)) return;
 
     for (let idx = 0; idx < strokes.length; idx++) {
@@ -1684,6 +2017,7 @@
       if (st.tool === 'text') {
         if (!st.text) continue;
         ctx.save();
+        if (useMultiplyForHighlighter) ctx.globalCompositeOperation = 'source-over';
         const { fontPx, fontStr } = buildTextFontString(st, wPx);
         ctx.font = fontStr;
         ctx.fillStyle = st.color || '#111827';
@@ -1701,6 +2035,9 @@
       }
 
       ctx.save();
+      if (useMultiplyForHighlighter) {
+        ctx.globalCompositeOperation = st.tool === 'highlighter' ? 'multiply' : 'source-over';
+      }
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.strokeStyle = st.color || '#111827';
@@ -1718,7 +2055,7 @@
     const ctx = inkCanvas.getContext('2d');
     const list = state.reader.strokesByPage[state.reader.pageNum] || [];
     const skipIdx = state.reader.textEditor.active ? state.reader.textEditor.editingIndex : -1;
-    renderStrokeListOntoCanvas(ctx, list, inkCanvas.width, inkCanvas.height, skipIdx);
+    renderStrokeListOntoCanvas(ctx, list, inkCanvas.width, inkCanvas.height, skipIdx, false);
 
     const activeCanvas = $('active-stroke-canvas');
     if (activeCanvas) {
@@ -1726,7 +2063,6 @@
     }
   }
 
-  /* Boîte englobante normalisée [0..1] d'une annotation Texte (pour clic d'édition & Gomme) */
   function getTextItemBoundsNorm(st) {
     const inkCanvas = $('ink-canvas');
     const wPx = (inkCanvas && inkCanvas.width) ? inkCanvas.width : 1000;
@@ -1841,7 +2177,6 @@
     const leftPx = Math.round(state.reader.textEditor.xNorm * cw);
     const topPx = Math.round(state.reader.textEditor.yNorm * ch);
 
-    // Positionner la barre d'outils juste au-dessus du point d'écriture (ou en dessous si tout en haut de la page)
     overlay.style.left = `${Math.max(4, Math.min(cw - 190, leftPx))}px`;
     overlay.style.top = `${Math.max(4, topPx - 34)}px`;
 
@@ -1861,7 +2196,7 @@
     const lines = (input.value || '').split('\n');
     const longest = Math.max(10, ...lines.map((l) => l.length));
     const fontPx = parseFloat(input.style.fontSize) || 16;
-    input.style.width = `${Math.min(state.reader.cssWidth * 0.85, Math.max(185, longest * fontPx * 0.64 + 28))}px`;
+    input.style.width = `${Math.min((state.reader.cssWidth || 700) * 0.85, Math.max(185, longest * fontPx * 0.64 + 28))}px`;
   }
 
   function commitActiveTextEditor() {
@@ -1891,7 +2226,6 @@
       if (te.editingIndex >= 0 && te.editingIndex < list.length) {
         const changed = JSON.stringify(te.originalItem) !== JSON.stringify(newItem);
         if (changed) {
-          // Restaurer l'original avant de prendre le snapshot Undo pour que ↶ revienne à l'état précédent
           list[te.editingIndex] = te.originalItem;
           pushUndoSnapshot(p);
           state.reader.strokesByPage[p][te.editingIndex] = newItem;
@@ -1903,7 +2237,6 @@
         markReaderDirty();
       }
     } else if (te.editingIndex >= 0 && te.editingIndex < list.length) {
-      // Texte vidé = suppression de l'annotation existante
       list[te.editingIndex] = te.originalItem;
       pushUndoSnapshot(p);
       state.reader.strokesByPage[p].splice(te.editingIndex, 1);
@@ -1940,7 +2273,7 @@
     }
   }
 
-  /* -------------------- ANNULER / RÉTABLIR & GOMME (TRAITS + TEXTE) -------------------- */
+  /* -------------------- ANNULER / RÉTABLIR & GOMME -------------------- */
   function pushUndoSnapshot(pageNum) {
     if (!state.reader.undoByPage[pageNum]) state.reader.undoByPage[pageNum] = [];
     const current = state.reader.strokesByPage[pageNum] || [];
@@ -2096,10 +2429,12 @@
 
     activeCanvas.addEventListener('pointerdown', (e) => {
       if (!state.reader.isOpen) return;
+      if (state.historyView !== 'reader') {
+        pushHistoryView('reader', '#partition');
+      }
       setHidden('ink-palette-popover', true);
       setHidden('page-jump-popover', true);
 
-      // Si un éditeur texte était ouvert sur la page et qu'on touche ailleurs sur la partition, on le valide !
       if (state.reader.textEditor.active) {
         commitActiveTextEditor();
       }
@@ -2112,7 +2447,6 @@
       const rect = activeCanvas.getBoundingClientRect();
       const pt = getNormCoords(e, rect);
 
-      // En outil Texte (🔤), un tap (doigt, stylet ou souris) permet de poser/modifier un texte, tout en gardant le swipe au doigt
       if (state.reader.tool === 'text' && !isSpenSideEraser) {
         activeCanvas.setPointerCapture(e.pointerId);
         const stage = $('reader-stage');
@@ -2257,7 +2591,6 @@
         }
 
         if (!d.moved) {
-          // Double-tap sur un texte existant pour l'éditer rapidement même sans être sur l'outil 🔤
           const now = Date.now();
           if (now - state.reader.lastTapTime < 340 && d.normPt) {
             const hitIdx = findTextAnnotationAt(d.normPt[0], d.normPt[1]);
@@ -2292,7 +2625,6 @@
     activeCanvas.addEventListener('pointerup', finishPointer);
     activeCanvas.addEventListener('pointercancel', finishPointer);
 
-    // Déplacement libre (drag) de la zone de texte clavier via "✥ Déplacer"
     const dragHandle = $('text-drag-handle');
     if (dragHandle) {
       dragHandle.addEventListener('pointerdown', (e) => {
@@ -2347,11 +2679,12 @@
     ctx.restore();
   }
 
-  /* -------------------- ENREGISTREMENT & ÉCRASEMENT DU FICHIER PDF (CORRIGÉ SANS ERREUR CLASSLIST) -------------------- */
+  /* -------------------- ENREGISTREMENT & ÉCRASEMENT DU FICHIER ORIGINAL (PDF OU IMAGE) -------------------- */
   async function saveAnnotationsOverwrite() {
     commitActiveTextEditor();
     const score = state.reader.score;
-    if (!score || !window.PDFLib) return false;
+    if (!score) return false;
+    if (score.mediaType !== 'image' && !window.PDFLib) return false;
 
     const saveBtn = $('btn-save-pdf');
     const saveLabel = $('save-btn-label');
@@ -2359,8 +2692,6 @@
     if (saveLabel) saveLabel.textContent = '⏳ Écriture…';
 
     try {
-      const { PDFDocument, degrees, BlendMode } = window.PDFLib;
-
       let cleanBase = await dbGet('cleanPdfs', score.id);
       if (!cleanBase) {
         cleanBase = new Uint8Array(state.reader.baseBytes.slice(0));
@@ -2370,13 +2701,54 @@
       }
 
       const hasStrokes = hasAnyStrokesInMap(state.reader.strokesByPage);
-      let finalPdfBytes;
+      let finalBytes;
 
       if (!hasStrokes) {
-        finalPdfBytes = new Uint8Array(cleanBase.slice(0));
+        finalBytes = new Uint8Array(cleanBase.slice(0));
         await dbDelete('strokes', score.id);
         delete state.appData.annotatedIds[score.id];
+      } else if (score.mediaType === 'image') {
+        const { img: cleanImg, url: cleanUrl } = await loadImageFromBytes(cleanBase, score.mimeType);
+        try {
+          const origW = cleanImg.naturalWidth || 1600;
+          const origH = cleanImg.naturalHeight || 2260;
+          const maxDim = Math.max(origW, origH);
+          const targetMax = Math.min(3840, Math.max(maxDim, 2000));
+          const scale = targetMax / maxDim;
+          const outW = Math.max(1, Math.round(origW * scale));
+          const outH = Math.max(1, Math.round(origH * scale));
+
+          const outCanvas = document.createElement('canvas');
+          outCanvas.width = outW;
+          outCanvas.height = outH;
+          const outCtx = outCanvas.getContext('2d');
+
+          outCtx.fillStyle = '#ffffff';
+          outCtx.fillRect(0, 0, outW, outH);
+          outCtx.drawImage(cleanImg, 0, 0, outW, outH);
+
+          const page1Strokes = state.reader.strokesByPage[1] || [];
+          renderStrokeListOntoCanvas(outCtx, page1Strokes, outW, outH, -1, true);
+
+          let exportMime = 'image/png';
+          if (score.mimeType === 'image/jpeg') exportMime = 'image/jpeg';
+          else if (score.mimeType === 'image/webp') exportMime = 'image/webp';
+
+          const outBlob = await new Promise((res) => outCanvas.toBlob(res, exportMime, 0.93));
+          if (!outBlob) throw new Error("Échec d'encodage de l'image annotée");
+          finalBytes = new Uint8Array(await outBlob.arrayBuffer());
+        } finally {
+          URL.revokeObjectURL(cleanUrl);
+        }
+
+        await dbPut('strokes', score.id, {
+          scoreId: score.id,
+          updatedAt: Date.now(),
+          pages: cloneStrokesMap(state.reader.strokesByPage)
+        });
+        state.appData.annotatedIds[score.id] = Date.now();
       } else {
+        const { PDFDocument, degrees, BlendMode } = window.PDFLib;
         const pdfDoc = await PDFDocument.load(cleanBase.slice(0), { ignoreEncryption: true });
         const pages = pdfDoc.getPages();
 
@@ -2398,7 +2770,7 @@
           off.height = Math.max(1, Math.round(viewH * exportScale));
           const offCtx = off.getContext('2d');
 
-          renderStrokeListOntoCanvas(offCtx, strokes, off.width, off.height);
+          renderStrokeListOntoCanvas(offCtx, strokes, off.width, off.height, -1, false);
 
           const pngBlob = await new Promise((res) => off.toBlob(res, 'image/png'));
           const pngBuf = await pngBlob.arrayBuffer();
@@ -2422,7 +2794,7 @@
           pdfPage.drawImage(pngImg, drawOpts);
         }
 
-        finalPdfBytes = await pdfDoc.save();
+        finalBytes = await pdfDoc.save();
         await dbPut('strokes', score.id, {
           scoreId: score.id,
           updatedAt: Date.now(),
@@ -2431,53 +2803,52 @@
         state.appData.annotatedIds[score.id] = Date.now();
       }
 
-      if (!finalPdfBytes || finalPdfBytes.byteLength < 100) {
-        throw new Error('Flux PDF invalide — fichier original préservé');
+      if (!finalBytes || finalBytes.byteLength < 60) {
+        throw new Error('Flux de fichier invalide — original préservé');
       }
 
-      // Écrasement direct sur le stockage local de la tablette
       const liveHandle = (state.dirMode === 'fsa' || state.dirMode === 'cached_fsa')
         ? await ensureLiveFileWriteHandle(score)
         : null;
 
       if (liveHandle) {
         const writable = await liveHandle.createWritable();
-        await writable.write(finalPdfBytes);
+        await writable.write(finalBytes);
         await writable.close();
 
         const updatedFile = await liveHandle.getFile();
         score.lastModified = updatedFile.lastModified;
         score.size = updatedFile.size;
-        if (finalPdfBytes.byteLength <= MAX_CACHED_PDF_BYTES) {
+        if (finalBytes.byteLength <= MAX_CACHED_FILE_BYTES) {
           await dbPut('pdfCache', score.id, {
             lastModified: score.lastModified,
-            bytes: new Uint8Array(finalPdfBytes.slice(0))
+            bytes: new Uint8Array(finalBytes.slice(0))
           });
         }
         await saveCatalogCache();
         showToast('Enregistré ✓');
       } else if (state.dirMode === 'demo') {
-        score.memoryBytes = new Uint8Array(finalPdfBytes.slice(0));
+        score.memoryBytes = new Uint8Array(finalBytes.slice(0));
         score.lastModified = Date.now();
-        score.size = finalPdfBytes.byteLength;
+        score.size = finalBytes.byteLength;
         showToast('Partition de démo enregistrée ✓');
       } else {
-        score.memoryBytes = new Uint8Array(finalPdfBytes.slice(0));
+        score.memoryBytes = new Uint8Array(finalBytes.slice(0));
         score.lastModified = Date.now();
-        if (finalPdfBytes.byteLength <= MAX_CACHED_PDF_BYTES) {
+        if (finalBytes.byteLength <= MAX_CACHED_FILE_BYTES) {
           await dbPut('pdfCache', score.id, {
             lastModified: score.lastModified,
-            bytes: new Uint8Array(finalPdfBytes.slice(0))
+            bytes: new Uint8Array(finalBytes.slice(0))
           });
         }
-        const blob = new Blob([finalPdfBytes], { type: 'application/pdf' });
+        const blob = new Blob([finalBytes], { type: score.mimeType || 'application/octet-stream' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
         a.download = score.fileName;
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 3000);
-        showToast('PDF annoté téléchargé ✓');
+        showToast('Fichier annoté téléchargé ✓');
       }
 
       state.previewCache.delete(score.id);
@@ -2486,7 +2857,7 @@
       await saveAppState(true);
       return true;
     } catch (err) {
-      console.error('Erreur enregistrement PDF:', err);
+      console.error('Erreur enregistrement:', err);
       showToast(`Erreur d'enregistrement : ${err.message || 'accès refusé'}`);
       return false;
     } finally {
@@ -2563,14 +2934,12 @@
       sw.classList.toggle('active', sw.dataset.color.toLowerCase() === activeColor.toLowerCase());
     });
 
-    // Afficher la section de curseur correspondant à l'outil sélectionné
     setHidden('palette-colors-block', tool === 'eraser');
     setHidden('pen-slider-section', tool !== 'pen' && tool !== 'nav');
     setHidden('highlighter-slider-section', tool !== 'highlighter');
     setHidden('text-slider-section', tool !== 'text');
     setHidden('eraser-slider-section', tool !== 'eraser');
 
-    // Mise à jour des curseurs & aperçus visuels en direct
     const penVal = Math.round((s.penWidth || 0.0028) * 10000);
     if ($('slider-pen-width')) $('slider-pen-width').value = penVal;
     if ($('pen-width-val')) $('pen-width-val').textContent = (penVal / 10).toFixed(1);
@@ -2613,23 +2982,17 @@
     const prof = getActiveProfile();
     const s = prof.settings;
 
-    // 1. Masquer/afficher tous les commentaires de tuto sur tout le corps de l'application
     document.body.classList.toggle('hide-tutorials', !!s.hideTutorials);
 
-    // 2. Appliquer le tri par défaut du profil et l'état replié/déplié des filtres
     state.sortBy = s.defaultSort || 'az';
     syncSortButtonsUI();
     setHidden('filters-collapsible', !!s.filtersCollapsed);
     const colBtn = $('btn-toggle-filters');
     if (colBtn) colBtn.textContent = s.filtersCollapsed ? '▾' : '▴';
 
-    // 3. Mettre à jour la barre rapide de profils en haut (Donna en rose, Gaëtan en bleu, etc.)
     renderQuickProfilesTopbar();
-
-    // 4. Mettre à jour les contrôles dans la modale Paramètres si ouverte
     syncProfileSettingsControls();
 
-    // 5. Rafraîchir la liste et l'aperçu
     applyFiltersAndRenderList(false);
     if (state.selectedScoreId) {
       const sc = state.scores.find((x) => x.id === state.selectedScoreId);
@@ -2784,7 +3147,6 @@
     const keyName = e.key === ' ' ? 'Space' : e.key;
     const codeName = e.code;
 
-    // Si l'onglet Pédale de la modale Paramètres est visible
     const settingsOpen = !$('modal-settings')?.classList.contains('hidden');
     const pedalPaneOpen = settingsOpen && !$('tab-pedal')?.classList.contains('hidden');
 
@@ -2864,7 +3226,6 @@
   function bindUIEvents() {
     build20ColorsGrid();
 
-    // Installation PWA
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
       state.deferredInstallPrompt = e;
@@ -2878,16 +3239,19 @@
       setHidden('btn-install-pwa', true);
     });
 
-    // Ouverture modale Paramètres & Profils
     $('btn-open-settings')?.addEventListener('click', () => {
       renderProfilesListInSettings();
       syncProfileSettingsControls();
       renderPedalSettingsUI();
       updateFolderStatusUI();
+      if (!state.reader.isOpen) {
+        pushHistoryView('settings', '#parametres');
+      }
       setHidden('modal-settings', false);
     });
 
-    // Navigation entre onglets de la modale Paramètres
+    $('btn-upgrade-scan-images')?.addEventListener('click', rescanCurrentFolder);
+
     document.querySelectorAll('.settings-tab').forEach((tab) => {
       tab.addEventListener('click', () => {
         state.learningPedalSide = null;
@@ -2900,7 +3264,6 @@
       });
     });
 
-    // Événements de modification des paramètres du profil actif
     const bindSetting = (id, handler) => {
       const el = $(id);
       if (el) el.addEventListener('change', () => { handler(el); saveAppState(true); });
@@ -2951,14 +3314,12 @@
       getProfSettings().autoSaveOnExit = el.checked;
     });
 
-    // Actions Dossier dans Paramètres
     $('btn-rescan-folder')?.addEventListener('click', rescanCurrentFolder);
     $('btn-change-folder')?.addEventListener('click', openDirectoryPicker);
     $('fallback-dir-input')?.addEventListener('change', (e) => handleFallbackDirectoryFiles(e.target.files));
     $('btn-load-demo-settings')?.addEventListener('click', loadDemoScores);
     $('btn-update-app')?.addEventListener('click', manualAppUpdate);
 
-    // Recherche & repli des filtres
     const searchInput = $('search-input');
     searchInput?.addEventListener('input', () => {
       state.searchQuery = searchInput.value;
@@ -2993,7 +3354,6 @@
       applyFiltersAndRenderList(false);
     });
 
-    // Onglets Catégories (Grille 2x2)
     document.querySelectorAll('.filter-tab').forEach((tab) => {
       tab.addEventListener('click', () => {
         document.querySelectorAll('.filter-tab').forEach((t) => t.classList.remove('active'));
@@ -3003,7 +3363,6 @@
       });
     });
 
-    // Pastilles Statuts (Grille 2x2)
     document.querySelectorAll('.status-pill').forEach((pill) => {
       pill.addEventListener('click', () => {
         document.querySelectorAll('.status-pill').forEach((p) => p.classList.remove('active'));
@@ -3013,7 +3372,6 @@
       });
     });
 
-    // Segments d'ordre de tri (A -> Z, Z -> A, Récents, Date PDF)
     document.querySelectorAll('.sort-seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.sortBy = btn.dataset.sort;
@@ -3038,7 +3396,6 @@
       }
     });
 
-    // Panneau d'aperçu à droite
     $('btn-preview-fav')?.addEventListener('click', () => {
       if (state.selectedScoreId) toggleFavorite(state.selectedScoreId);
     });
@@ -3065,8 +3422,8 @@
       saveAppState(true);
     });
 
-    // Lecteur Plein Écran
     $('btn-reader-back')?.addEventListener('click', requestCloseReader);
+    $('btn-pill-back')?.addEventListener('click', requestCloseReader);
     $('btn-reader-fav')?.addEventListener('click', () => {
       if (state.reader.score) toggleFavorite(state.reader.score.id);
     });
@@ -3076,6 +3433,7 @@
     $('btn-pill-next')?.addEventListener('click', () => goToPage(state.reader.pageNum + 1, 'right'));
 
     $('btn-page-indicator')?.addEventListener('click', () => {
+      if (state.reader.pageCount <= 1) return;
       setHidden('ink-palette-popover', true);
       toggleClass('page-jump-popover', 'hidden');
     });
@@ -3086,7 +3444,6 @@
       goToPage(parseInt(e.target.value, 10));
     });
 
-    // Zoom & Ajustement
     $('btn-fit-mode')?.addEventListener('click', () => {
       const s = getProfSettings();
       s.fitMode = s.fitMode === 'height' ? 'width' : 'height';
@@ -3104,7 +3461,6 @@
       renderCurrentReaderPage();
     });
 
-    // Bouton S Pen & Outils (Stylo, Surligneur, Texte clavier, Gomme)
     $('btn-spen-only')?.addEventListener('click', () => {
       const s = getProfSettings();
       s.sPenOnly = !s.sPenOnly;
@@ -3131,7 +3487,6 @@
       toggleClass('ink-palette-popover', 'hidden');
     });
 
-    // Couleur libre + Curseurs continus d'épaisseur / largeur / taille
     $('custom-color-input')?.addEventListener('input', (e) => {
       applyPickedColor(e.target.value);
     });
@@ -3188,7 +3543,6 @@
       saveAppState(false);
     });
 
-    // Contrôles de l'éditeur Texte flottant sur partition
     $('sheet-text-input')?.addEventListener('input', autoResizeTextInput);
     $('btn-text-commit')?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -3239,15 +3593,16 @@
     $('btn-collapse-toolbar')?.addEventListener('click', () => setToolbarCollapsed(true));
     $('btn-expand-toolbar')?.addEventListener('click', () => setToolbarCollapsed(false));
 
-    // Modale modifications non enregistrées
-    $('btn-unsaved-cancel')?.addEventListener('click', () => setHidden('modal-unsaved', true));
-    $('btn-unsaved-discard')?.addEventListener('click', finalizeCloseReader);
+    $('btn-unsaved-cancel')?.addEventListener('click', () => {
+      setHidden('modal-unsaved', true);
+      pushHistoryView('reader', '#partition');
+    });
+    $('btn-unsaved-discard')?.addEventListener('click', () => finalizeCloseReader());
     $('btn-unsaved-save')?.addEventListener('click', async () => {
       const ok = await saveAnnotationsOverwrite();
       if (ok) finalizeCloseReader();
     });
 
-    // Création d'un nouveau profil dans Paramètres
     let pickedAvatarColor = '#ec4899';
     $('new-profile-colors')?.querySelectorAll('.color-pick').forEach((cp) => {
       cp.addEventListener('click', () => {
@@ -3281,9 +3636,8 @@
       showToast(`Profil "${name}" créé`);
     });
 
-    // Export / Import JSON
     $('btn-export-backup')?.addEventListener('click', () => {
-      const blob = new Blob([JSON.stringify({ version: 2, exportedAt: Date.now(), appData: state.appData }, null, 2)], {
+      const blob = new Blob([JSON.stringify({ version: 3, exportedAt: Date.now(), appData: state.appData }, null, 2)], {
         type: 'application/json'
       });
       const url = URL.createObjectURL(blob);
@@ -3311,7 +3665,6 @@
       }
     });
 
-    // Pédale Bluetooth dans Paramètres
     $('btn-learn-prev')?.addEventListener('click', () => {
       state.learningPedalSide = 'prev';
       $('btn-learn-prev').textContent = '⏳ Appuyez sur la pédale…';
@@ -3330,23 +3683,31 @@
       showToast('Touches de pédale réinitialisées');
     });
 
-    // Fermeture modales
     document.querySelectorAll('.btn-close-modal').forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.learningPedalSide = null;
-        setHidden(btn.dataset.close, true);
+        if (btn.dataset.close === 'modal-settings') {
+          closeSettingsModal();
+        } else {
+          state.learningPedalSide = null;
+          setHidden(btn.dataset.close, true);
+        }
       });
     });
     document.querySelectorAll('.modal-backdrop').forEach((bd) => {
       bd.addEventListener('click', (e) => {
         if (e.target === bd && bd.id !== 'modal-unsaved') {
-          state.learningPedalSide = null;
-          setHidden(bd, true);
+          if (bd.id === 'modal-settings') {
+            closeSettingsModal();
+          } else {
+            state.learningPedalSide = null;
+            setHidden(bd, true);
+          }
         }
       });
     });
 
     window.addEventListener('keydown', handleGlobalKeyDown);
+    window.addEventListener('popstate', handleAndroidBackPopState);
 
     let resizeTimer = null;
     window.addEventListener('resize', () => {
@@ -3364,38 +3725,56 @@
     setupInkCanvasEvents();
   }
 
-  /* -------------------- DÉMARRAGE INSTANTANÉ SANS REDÉCLARATION DE DOSSIER -------------------- */
+  /* -------------------- DÉMARRAGE INSTANTANÉ (PDF + IMAGES) -------------------- */
   async function boot() {
+    try {
+      if (window.location.hash === '#partition' || window.location.hash === '#parametres') {
+        history.replaceState({ pupitreView: 'library' }, '', window.location.pathname + window.location.search);
+      } else {
+        history.replaceState({ pupitreView: 'library' }, '', window.location.href);
+      }
+    } catch (_) {}
+
     bindUIEvents();
     await initOfflineCapabilities();
 
     try {
       state.db = await openDatabase();
 
-      // 1. Charger les profils (Donna & Gaëtan par défaut + migration auto depuis v1)
       const storedState = await dbGet('kv', 'appState');
       if (storedState) {
         state.appData = migrateAndNormalizeAppData(storedState);
         await dbPut('kv', 'appState', state.appData);
       }
 
-      // 2. Afficher IMMÉDIATEMENT toutes les partitions depuis le catalogue mémorisé (0 clic, 0 attente !)
       const cachedCatalog = await dbGet('kv', 'cachedCatalog');
+      let loadedCatalogVersion = 0;
       if (cachedCatalog && Array.isArray(cachedCatalog.scores) && cachedCatalog.scores.length > 0) {
+        loadedCatalogVersion = cachedCatalog.catalogVersion || 2;
         state.folderName = cachedCatalog.folderName || 'Partitions';
         state.dirMode = 'cached_fsa';
-        state.scores = cachedCatalog.scores.map((s) => ({
-          id: s.id,
-          name: s.name,
-          fileName: s.fileName,
-          folder: s.folder || 'Racine',
-          handle: null,
-          fileObj: null,
-          memoryBytes: null,
-          lastModified: s.lastModified || 0,
-          size: s.size || 0,
-          pageCount: s.pageCount || null
-        }));
+        state.scores = cachedCatalog.scores.map((s) => {
+          const inferred = getMediaInfoFromFileName(s.fileName || s.id) || {
+            mediaType: 'pdf',
+            mimeType: 'application/pdf',
+            formatBadge: 'PDF'
+          };
+          return {
+            id: s.id,
+            name: s.name,
+            fileName: s.fileName,
+            folder: s.folder || 'Racine',
+            mediaType: s.mediaType || inferred.mediaType,
+            mimeType: s.mimeType || inferred.mimeType,
+            formatBadge: s.formatBadge || inferred.formatBadge,
+            handle: null,
+            fileObj: null,
+            memoryBytes: null,
+            lastModified: s.lastModified || 0,
+            size: s.size || 0,
+            pageCount: s.pageCount || (inferred.mediaType === 'image' ? 1 : null)
+          };
+        });
       }
 
       applyActiveProfileSettingsToUI();
@@ -3403,7 +3782,6 @@
       updateFolderStatusUI();
       applyFiltersAndRenderList(state.scores.length > 0);
 
-      // 3. Connexion directe et silencieuse au dossier local en arrière-plan
       const savedDir = await dbGet('kv', 'dirHandle');
       if (savedDir) {
         state.savedDirHandle = savedDir;
@@ -3416,15 +3794,14 @@
             state.dirHandle = savedDir;
             state.dirMode = 'fsa';
             updateFolderStatusUI();
-            // Synchronisation silencieuse en arrière-plan sans bloquer la lecture
             scanFsaDirectory(savedDir, { silent: state.scores.length > 0 }).catch(() => {});
           } else {
-            // Vérifier si la lecture seule est déjà accordée sans prompt
             const readPerm = await savedDir.queryPermission({ mode: 'read' });
-            if (readPerm === 'granted' && state.scores.length === 0) {
-              scanFsaDirectory(savedDir, { silent: false }).catch(() => {});
+            if (readPerm === 'granted') {
+              scanFsaDirectory(savedDir, { silent: state.scores.length > 0 }).catch(() => {});
+            } else if (loadedCatalogVersion > 0 && loadedCatalogVersion < CATALOG_VERSION) {
+              setHidden('btn-upgrade-scan-images', false);
             } else if (state.scores.length === 0) {
-              // Uniquement si aucun cache n'existait encore (ex: tout premier passage v1 -> v2)
               applyFiltersAndRenderList(false);
             }
           }
